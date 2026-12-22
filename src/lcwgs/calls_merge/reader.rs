@@ -33,8 +33,8 @@ pub(super) struct CallsReader {
     at_pos: u32,
     line_no: u64,
     seq: u64,
-    /// One contig only: lines of earlier contigs are skipped, the first line of a later one
-    /// ends the stream.
+    /// One contig only: other lines are skipped, and after its records the first line of a
+    /// later one ends the stream.
     only: Option<u32>,
 }
 
@@ -81,8 +81,8 @@ impl CallsReader {
                 i
             };
             if let Some(t) = self.only {
-                if idx < t { continue; }
-                if idx > t { return Ok(()); }
+                if idx > t && self.prev.is_some() { return Ok(()); }
+                if idx != t { continue; }
             }
             // Every record has the columns of the header's one sample, written or copied.
             let n_tabs = memchr::memchr_iter(b'\t', line).count();

@@ -18,6 +18,7 @@ pub mod parquet_merge;
 pub mod parquet_output;
 pub mod pgen_output;
 pub mod selfdecode_output;
+pub mod vcf_text;
 pub mod target_io;
 pub mod passthrough;
 pub mod phase_only;

@@ -18,7 +18,8 @@
 
 use crate::io::allele_norm::is_sequence;
 use crate::io::contig_length::same_contig;
-use crate::io::target_io::{allele_upper, n_target_markers, split_vcf_fields, TargetMarker, VcfFields, VcfLines, GT_MISSING};
+use crate::io::target_io::{allele_upper, fast_parse_i64, n_target_markers, names_phase_set, split_vcf_fields, TargetMarker, VcfFields, VcfLines, GT_MISSING};
+use crate::io::vcf_text::{check_record, panel_name, Call};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -79,15 +80,6 @@ fn replay(path: &str, markers: &[TargetMarker], mut each: impl FnMut(Line) -> io
 pub fn eligible(path: &str, markers: &[TargetMarker], genotypes: &[Vec<[u8; 2]>], chrom: &str) -> io::Result<Vec<bool>> {
     let mut out = vec![false; markers.len()];
     replay(path, markers, |line| {
-        // VCFv4.4 lets a GT start with its first allele's phase; the reader takes such a call as missing.
-        if let Line::Data(_, Some(f), _) = &line
-            && same_contig(f.chrom, chrom)
-            && let Some(k) = f.gt_index
-            && f.gt_region.split(|&b| b == b'\t').filter_map(|c| c.split(|&b| b == b':').nth(k)).any(|g| matches!(g, [b'/' | b'|', ..])) {
-            return Err(crate::Fatal::error(2, format!(
-                "{}: the GT at {}:{} starts with a phase separator (VCFv4.4), which --phase-only does not read; write it as 0/1 or 0|1",
-                path, f.chrom, f.pos)).into());
-        }
         if let Line::Data(_, Some(f), Some(t)) = line
             && is_sequence(f.ref_allele.as_bytes()) && is_sequence(f.alt_allele.as_bytes())
             && same_contig(f.chrom, chrom)
@@ -103,11 +95,12 @@ pub fn eligible(path: &str, markers: &[TargetMarker], genotypes: &[Vec<[u8; 2]>]
     Ok(out)
 }
 
-/// A contig name as `intersect_variants` compares it: without a lower-case `chr`.
-fn panel_name(c: &str) -> &str { c.strip_prefix("chr").unwrap_or(c) }
-
-/// Refuses a BCF input (by name or content): the output copies lines of VCF text.
-pub fn refuse_bcf(path: &str) -> io::Result<()> {
+/// Refuses a BCF input (by name or content), since the output copies lines of VCF text, and a
+/// pipe, since the input is read more than once.
+pub fn check_input(path: &str) -> io::Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Err(crate::Fatal::error(2, format!("--phase-only reads its input more than once: {path} must be a file, not a pipe")).into());
+    }
     if path.ends_with(".bcf") || VcfLines::open(path)?.is_bcf()? {
         return Err(crate::Fatal::error(2, format!(
             "--phase-only reads VCF text (.vcf or .vcf.gz): {} is BCF; convert it with bcftools view -Oz", path)).into());
@@ -204,10 +197,33 @@ pub fn write(
     published
 }
 
-fn with_suffix(p: &Path, s: &str) -> PathBuf {
+/// `p` with `s` after its whole name.
+pub fn with_suffix(p: &Path, s: &str) -> PathBuf {
     let mut o = p.as_os_str().to_owned();
     o.push(s);
     PathBuf::from(o)
+}
+
+/// The phase qualities for the input's record order. A quality is relative to the sample's previous
+/// heterozygote in the panel's order; records at one position can come in another order in the
+/// input (`target_idx` descends), and there the next heterozygote of each sample has none.
+fn qualities_in_input_order(q: &[u8], alleles: &[u8], target_idx: &[usize], n_samples: usize) -> Vec<u8> {
+    let mut q = q.to_vec();
+    let mut order: Vec<usize> = (0..target_idx.len()).collect();
+    order.sort_by_key(|&ci| target_idx[ci]);
+    let mut broken = vec![false; n_samples];
+    let mut next = 0;
+    for ci in order {
+        if ci != next { broken.fill(true); }
+        next = ci + 1;
+        let row = &alleles[2 * ci * n_samples..];
+        for s in (0..n_samples).filter(|&s| row[2 * s] != row[2 * s + 1]) {
+            let q = &mut q[ci * n_samples + s];
+            // One without a quality (a rare variant's) is not in the chain the qualities follow.
+            if broken[s] && *q != crate::diploid::PQ_NONE { (*q, broken[s]) = (crate::diploid::PQ_NONE, false); }
+        }
+    }
+    q
 }
 
 fn write_to(
@@ -216,29 +232,33 @@ fn write_to(
 ) -> io::Result<Counts> {
     let mut chip_of = vec![usize::MAX; markers.len()];
     for (ci, &t) in target_idx.iter().enumerate() { chip_of[t] = ci; }
-    let contigs = data_contigs(input)?;
+    let pq = phased.and_then(|p| Some(qualities_in_input_order(p.pq?, p.alleles, target_idx, n_samples)));
+    let phased = phased.map(|p| Phased { pq: pq.as_deref(), ..*p });
+    let (meta, contigs) = header_and_contigs(input)?;
     let bgzf = noodles_bgzf::io::multithreaded_writer::Builder::default()
         .set_worker_count(std::num::NonZeroUsize::new(4).unwrap())
         .build_from_writer(file);
     let mut w = io::BufWriter::with_capacity(4 << 20, bgzf);
-    let mut meta: Vec<Vec<u8>> = Vec::new();
+    let mut headed = false;
     let mut order = Order::default();
     let mut counts = Counts::default();
     let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
     replay(input, markers, |line| {
         match line {
-            Line::Header(l) if l.starts_with(b"##") => meta.push(l.to_vec()),
+            // The header is written once: a file concatenated from several repeats it.
+            Line::Header(l) if headed || !l.starts_with(b"#CHROM") => {}
             Line::Header(l) => {
-                write_header(&mut w, &meta, &contigs, o, phased.is_some_and(|p| p.pq.is_some()))?;
+                write_header(&mut w, &meta, &contigs, o, pq.is_some())?;
                 w.write_all(l)?;
                 w.write_all(b"\n")?;
+                headed = true;
             }
             Line::Data(l, f, t) => {
                 order.check(input, l, n_samples)?;
                 let on_chrom = l.split(|&b| b == b'\t').next().is_some_and(|c| same_contig(&String::from_utf8_lossy(c), o.chrom));
                 order.on_chrom += on_chrom as usize;
                 let ci = t.map(|t| chip_of[t]).filter(|&c| c != usize::MAX);
-                match (ci, phased) {
+                match (ci, &phased) {
                     (Some(ci), Some(p)) => {
                         buf.clear();
                         phased_line(&mut buf, l, f.as_ref().unwrap(), ci, n_samples, p, o.filter)?;
@@ -278,13 +298,10 @@ struct Order {
 
 impl Order {
     fn check(&mut self, input: &str, line: &[u8], n_samples: usize) -> io::Result<()> {
+        check_record(input, line, n_samples)?;
         let mut f = line.split(|&b| b == b'\t');
         let (c, p) = (f.next().unwrap_or(b""), f.next().unwrap_or(b""));
-        let pos = std::str::from_utf8(p).ok().and_then(|s| s.parse::<i64>().ok()).filter(|&p| p > 0);
-        let Some(pos) = pos.filter(|_| f.count() == 7 + n_samples) else {
-            return Err(crate::Fatal::error(2, format!("{}: not a VCF record of {} sample(s): {}", input, n_samples,
-                String::from_utf8_lossy(&line[..line.len().min(80)]))).into());
-        };
+        let pos = fast_parse_i64(p);
         self.n += 1;
         if self.n == 1 {
             self.contig = c.to_vec();
@@ -304,16 +321,28 @@ fn unsorted(input: &str, c: &[u8], pos: i64) -> io::Error {
         input, String::from_utf8_lossy(c), pos)).into()
 }
 
-/// The contigs of the input's records, in order.
-fn data_contigs(path: &str) -> io::Result<Vec<String>> {
+/// The input's `##` lines and the contigs of its records, in order. A header repeated further down
+/// (concatenated files) must be the first one: its records are written under that.
+fn header_and_contigs(path: &str) -> io::Result<(Vec<Vec<u8>>, Vec<String>)> {
     let mut lines = VcfLines::open(path)?;
-    let mut out: Vec<String> = Vec::new();
+    let (mut meta, mut contigs): (Vec<Vec<u8>>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut headed = false;
     while let Some(line) = lines.next_line()? {
-        if line.is_empty() || line.starts_with(b"#") { continue; }
-        let c = line.split(|&b| b == b'\t').next().unwrap_or(b"");
-        if !out.iter().any(|o| o.as_bytes() == c) { out.push(String::from_utf8_lossy(c).into_owned()); }
+        if line.starts_with(b"##") {
+            if !headed {
+                meta.push(line.to_vec());
+            } else if !meta.iter().any(|m| m == line) {
+                return Err(crate::Fatal::error(2, format!("{path} has a second header with a line the first does not have ({}): \
+join the files with bcftools concat", String::from_utf8_lossy(line))).into());
+            }
+        } else if line.starts_with(b"#") {
+            headed = true;
+        } else if !line.is_empty() {
+            let c = line.split(|&b| b == b'\t').next().unwrap_or(b"");
+            if !contigs.iter().any(|o| o.as_bytes() == c) { contigs.push(String::from_utf8_lossy(c).into_owned()); }
+        }
     }
-    Ok(out)
+    Ok((meta, contigs))
 }
 
 /// The input's `##fileformat`, Selphi's lines, then the input's others (but the definitions Selphi writes), then a
@@ -399,26 +428,29 @@ fn without_idx(l: &str) -> String {
 }
 
 /// A copied line with each phased heterozygote (`0|1`, `1|2`, `.|1`) that names no phase set (PS, or
-/// VCFv4.4's PSL)
-/// written unphased; `None` when it has none.
+/// VCFv4.4's PSL) written unphased, without its phase quality; `None` when it has none.
 fn unphase(line: &[u8]) -> Option<Vec<u8>> {
     let cols: Vec<&[u8]> = line.split(|&b| b == b'\t').collect();
     let at = |key: &[u8]| cols.get(8).and_then(|f| f.split(|&b| b == b':').position(|k| k == key));
-    let (gt_at, sets) = (at(b"GT")?, [at(b"PS"), at(b"PSL")]);
-    let mut out: Option<Vec<u8>> = None;
-    let mut start = cols[..9].iter().map(|c| c.len() + 1).sum::<usize>();
+    let (gt_at, pq_at, sets) = (at(b"GT")?, at(b"PQ"), [at(b"PS"), at(b"PSL")]);
+    let mut changed = false;
+    let mut out = cols[..9].join(&b'\t');
     for col in &cols[9..] {
+        out.push(b'\t');
         let sub: Vec<&[u8]> = col.split(|&b| b == b':').collect();
         let gt = sub.get(gt_at).copied().unwrap_or(b"");
-        let own_set = sets.iter().flatten().filter_map(|&k| sub.get(k)).any(|v| v.iter().any(|b| !b".,".contains(b)));
-        if gt.contains(&b'|') && !own_set && is_het(gt) {
-            let from = start + sub[..gt_at].iter().map(|x| x.len() + 1).sum::<usize>();
-            let new = out.get_or_insert_with(|| line.to_vec());
-            for b in &mut new[from..from + gt.len()] { if *b == b'|' { *b = b'/'; } }
+        let own_set = sets.iter().flatten().filter_map(|&k| sub.get(k)).any(|v| names_phase_set(v));
+        if !gt.contains(&b'|') || own_set || !is_het(gt) {
+            out.extend_from_slice(col);
+            continue;
         }
-        start += col.len() + 1;
+        changed = true;
+        let gt: Vec<u8> = gt.iter().map(|&b| if b == b'|' { b'/' } else { b }).collect();
+        let sub: Vec<&[u8]> = sub.into_iter().enumerate()
+            .map(|(k, v)| if k == gt_at { &gt[..] } else if Some(k) == pq_at { b"." } else { v }).collect();
+        out.extend_from_slice(&sub.join(&b':'));
     }
-    out
+    changed.then_some(out)
 }
 
 /// Whether a GT lists two different alleles (a missing one counts as one).
@@ -444,14 +476,14 @@ fn phased_line(
     for s in 0..n_samples {
         let given = cols.get(9 + s).and_then(|c| c.split(|&b| b == b':').nth(gt_at)).unwrap_or(b".");
         samples.push(b'\t');
-        if let [g0 @ (b'0' | b'1'), b'/' | b'|', g1 @ (b'0' | b'1')] = given {
+        if let Call { first: Some(g0), second: Some(Some(g1)), .. } = Call::parse(given, 1, true) {
             let al = |a: u8| if flip { 1 - a.min(1) } else { a };
             let (a, b) = (al(row[2 * s]), al(row[2 * s + 1]));
-            if (a.min(b), a.max(b)) != ((g0 - b'0').min(g1 - b'0'), (g0 - b'0').max(g1 - b'0')) {
+            if (usize::from(a.min(b)), usize::from(a.max(b))) != (g0.min(g1), g0.max(g1)) {
                 // A heterozygote of a sample read as haploid here was phased as missing: it keeps
                 // its call. Anything else is a bug.
                 if g0 != g1 && p.haploid.contains(&(ci, s)) {
-                    samples.extend_from_slice(&[*g0, b'/', *g1]);
+                    samples.extend_from_slice(&[b'0' + g0 as u8, b'/', b'0' + g1 as u8]);
                     an += 2;
                     ac += 1;
                     continue;
@@ -469,7 +501,7 @@ fn phased_line(
             samples.extend_from_slice(given);
             for a in given.split(|&b| b == b'/' || b == b'|').filter(|a| !a.is_empty() && *a != b".") {
                 an += 1;
-                ac += (a != b"0") as u32;
+                ac += (fast_parse_i64(a) > 0) as u32;
             }
         }
     }
@@ -725,21 +757,60 @@ chr21\t5\t.\tA\tC\t.\t.\t.\tGT\t0/1\nchr22\t10\t.\tA\t<NON_REF>\t.\t.\tEND=20\tG
         let head = "22\t1\t.\tA\tC|\t.\t.\tX=0|1\tGT:AB";
         assert_eq!(unphase(format!("{head}\t0|0:0|1\t0|1:0|1\t1/0:.").as_bytes()).unwrap(),
             format!("{head}\t0|0:0|1\t0/1:0|1\t1/0:.").as_bytes());
+        assert_eq!(unphase(b"22\t1\t.\tA\tC\t.\t.\t.\tPQ:GT:DP\t40:0|1:7\t30:1|1:8").unwrap(),
+            b"22\t1\t.\tA\tC\t.\t.\t.\tPQ:GT:DP\t.:0/1:7\t30:1|1:8", "no quality of a phase that is gone");
         assert!(unphase(format!("{head}\t0|0:0|1\t1:.\t1/0:.").as_bytes()).is_none());
         let psl = |call: &str| unphase(format!("22\t1\t.\tA\tC\t.\t.\t.\tGT:PSL\t{call}").as_bytes()).is_some();
         assert!(psl("0|1:.,.") && !psl("|0/1:chr22*101*1,."));
     }
 
     #[test]
-    fn a_gt_that_starts_with_its_phase_is_refused() {
+    fn a_quality_is_kept_only_where_the_input_has_the_panels_order() {
+        let none = crate::diploid::PQ_NONE;
+        // Sample 1 is heterozygous everywhere, sample 2 not at the third record.
+        let alleles = [0u8, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1];
+        let q = [none, none, 5, 6, 2, none, 7, 8, 3, 4];
+        assert_eq!(qualities_in_input_order(&q, &alleles, &[0, 1, 2, 3, 4], 2), q);
+        let swapped = qualities_in_input_order(&q, &alleles, &[1, 0, 2, 3, 4], 2);
+        assert_eq!(swapped, [none, none, none, none, none, none, 7, none, 3, 4]);
+        // The third record has no quality (phased as rare): the one after it still refers past it.
+        let rare = qualities_in_input_order(&[none, 5, none, 2, 9], &[0, 1, 0, 1, 0, 1, 0, 1, 0, 1], &[1, 0, 2, 3, 4], 1);
+        assert_eq!(rare, [none, none, none, none, 9]);
+    }
+
+    #[test]
+    fn a_repeated_header_is_written_once_and_a_telomere_is_copied() {
         let dir = tempfile::tempdir().unwrap();
-        for (call, refused) in [("/0/1", true), ("|1", true), ("0/1", false), ("1|0", false), ("1", false)] {
-            let (path, m, g) = input(dir.path(), &["chr22\t100\trs1\tA\tC\t50\tPASS\t.\tDP:GT\t0/1"]);
-            std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("\t0/1", &format!("\t/3:{call}"))).unwrap();
-            let e = eligible(&path, &m, &g, "22");
-            assert_eq!(e.is_err(), refused, "{call}");
-            assert!(e.err().is_none_or(|e| e.to_string().contains("starts with a phase separator")));
-        }
+        let (path, m, _) = input(dir.path(), &["chr22\t100\trs1\tA\tC\t50\tPASS\t.\tGT\t0/1"]);
+        let one = std::fs::read_to_string(&path).unwrap().replace("\t0/1", "\t00/01");
+        let header: String = one.lines().filter(|l| l.starts_with('#')).map(|l| format!("{l}\n")).collect();
+        let telomere = "chr22\t0\t.\tN\t<X>\t.\t.\t.\tGT\t0/0\n";
+        std::fs::write(&path, format!("{header}{telomere}{}{header}", &one[header.len()..])).unwrap();
+        let out = dir.path().join("o.vcf.gz");
+        let p = Phased { alleles: &[1, 0], transforms: &[0], pq: None, haploid: &[] };
+        write(&path, &out, &m, &[0], 1, Some(&p), &opts(false)).unwrap();
+        let lines = lines_of(&out);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("#CHROM")).count(), 1);
+        assert_eq!(lines[lines.len() - 2], telomere.trim_end());
+        assert!(lines.last().unwrap().ends_with("AF=0.5000;AC=1;AN=2\tGT\t1|0"), "00/01 is 0/1");
+        std::fs::write(&path, one.replace("\t00/01", "\t00")).unwrap();
+        write(&path, &out, &m, &[0], 1, Some(&p), &opts(false)).unwrap();
+        assert!(lines_of(&out).last().unwrap().ends_with("AF=0.0000;AC=0;AN=1\tGT\t00"), "a haploid 00 is REF");
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"##fileformat=VCFv4.4\n").unwrap();
+        let e = write(&path, &out, &m, &[0], 1, Some(&p), &opts(false)).unwrap_err();
+        assert!(e.to_string().contains("second header"), "another header: {e}");
+    }
+
+    #[test]
+    fn a_vcf44_leading_phase_is_read_as_the_call_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, m, _) = input(dir.path(), &["chr22\t100\trs1\tA\tC\t50\tPASS\t.\tGT\t0/1"]);
+        std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("\t0/1", "\t/0/1")).unwrap();
+        let out = dir.path().join("o.vcf.gz");
+        let p = Phased { alleles: &[1, 0], transforms: &[0], pq: None, haploid: &[] };
+        write(&path, &out, &m, &[0], 1, Some(&p), &opts(false)).unwrap();
+        assert!(lines_of(&out).last().unwrap().ends_with("AF=0.5000;AC=1;AN=2\tGT\t1|0"));
     }
 
     #[test]
@@ -842,8 +913,8 @@ chr21\t5\t.\tA\tC\t.\t.\t.\tGT\t0/1\nchr22\t10\t.\tA\t<NON_REF>\t.\t.\tEND=20\tG
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("x.bcf");
         std::fs::write(&p, b"x").unwrap();
-        assert!(refuse_bcf(p.to_str().unwrap()).is_err());
+        assert!(check_input(p.to_str().unwrap()).is_err());
         let (path, _, _) = input(dir.path(), &LINES[..1]);
-        assert!(refuse_bcf(&path).is_ok());
+        assert!(check_input(&path).is_ok());
     }
 }

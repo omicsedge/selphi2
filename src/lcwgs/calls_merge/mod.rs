@@ -246,13 +246,7 @@ pub fn run_single(args: &CallsArgs, prep: Prepared, params: &LcwgsParams, srp: &
         return Err(crate::Fatal::error(2, format!("--calls: the FASTA has no contig {cname}")).into());
     };
     // The contig's first record by the calls file's own .tbi (no index: stream and skip).
-    let tbi = format!("{}.tbi", args.calls);
-    let start = Path::new(&tbi).exists().then(|| crate::srp::csi::parse_tbi(Path::new(&tbi)).ok()).flatten()
-        .and_then(|ix| crate::srp::csi::tbi_contig_start(&ix, cname));
-    let lines = match start {
-        Some(at) => VcfLines::open_at(args.calls, at)?,
-        None => lines,
-    };
+    let lines = VcfLines::open_contig(args.calls, crate::srp::csi::tbi_start(args.calls, cname), cname).unwrap_or(lines);
     let mut reader = reader::CallsReader::new(lines, header, Some(contig))?;
 
     let t = std::time::Instant::now();
@@ -271,6 +265,7 @@ pub fn run_single(args: &CallsArgs, prep: Prepared, params: &LcwgsParams, srp: &
     header.write(&mut hb, args.extra_header, &provenance(args, header, &reads_sample, params))?;
     w.header(&hb)?;
     let mut sh = merge::Shared::default();
+    sh.parser.leading_phase = header.leading_phase;
     let cx = merge::Contig { pol: &args.policy, srp, out: &out, depth: &depth, fa: RefSlice::new(&refseq.seq, refseq.off),
         contig, name: cname, region: region.map(|(_, s, e)| (s, e)) };
     merge::merge_contig(&cx, &mut sh, &mut reader, &mut w)?;
@@ -319,6 +314,7 @@ pub fn run_multi(args: &CallsArgs, prep: Prepared, params: &LcwgsParams, set: &P
     header.write(&mut hb, args.extra_header, &provenance(args, header, &reads_sample, params))?;
     w.header(&hb)?;
     let mut sh = merge::Shared::default();
+    sh.parser.leading_phase = header.leading_phase;
     let t = std::time::Instant::now();
     let mut t_merge = 0.0f64;
     let mut line: Vec<u8> = Vec::new();

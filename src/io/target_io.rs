@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::io::vcf_text::{open_text, warn_no_eof, Call, VcfHeader};
 use crate::srp::SrpReader;
 use crate::selphi_info;
 
@@ -152,17 +153,10 @@ fn reconcile_ladder(
 /// line), which in practice is pure ASCII digits.
 #[inline]
 pub(crate) fn fast_parse_i64(bytes: &[u8]) -> i64 {
-    let mut n: i64 = 0;
-    let mut seen_digit = false;
-    for &b in bytes {
-        if b.is_ascii_digit() {
-            n = n * 10 + (b - b'0') as i64;
-            seen_digit = true;
-        } else if !(b.is_ascii_whitespace() || b == b'+') {
-            return -1; // any unexpected byte → invalid POS
-        }
-    }
-    if seen_digit { n } else { -1 }
+    // 18 digits: past them the value could overflow, and no VCF number is that long.
+    let bytes = bytes.strip_prefix(b"+").unwrap_or(bytes); // a VCF Integer may be signed
+    if bytes.is_empty() || bytes.len() > 18 || !bytes.iter().all(u8::is_ascii_digit) { return -1; }
+    bytes.iter().fold(0, |n, &b| n * 10 + i64::from(b - b'0'))
 }
 
 // ---------------------------------------------------------------------------
@@ -171,7 +165,7 @@ pub(crate) fn fast_parse_i64(bytes: &[u8]) -> i64 {
 // is dispatched to read_target_bcf by each reader before these are called.
 // ---------------------------------------------------------------------------
 
-/// The lines of a VCF text file (BGZF or plain) read in pieces, so memory holds one piece and
+/// The lines of a VCF text file (BGZF, gzip or plain) read in pieces, so memory holds one piece and
 /// not the decompressed file (a whole-genome gVCF is tens of GB of text). Each line comes
 /// without its terminator, as [`text_lines`] gives a buffer's: the same lines in the same order.
 pub(crate) struct VcfLines {
@@ -192,22 +186,37 @@ impl VcfLines {
     pub(crate) fn open(path: &str) -> std::io::Result<Self> { Self::open_with(path, LINE_PIECE) }
 
     fn open_with(path: &str, piece: usize) -> std::io::Result<Self> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| crate::Fatal::error(1, format!("Cannot open {}: {}", path, e)))?;
-        let reader: Box<dyn std::io::Read> = if path.ends_with(".gz") || path.ends_with(".bgz") {
-            Box::new(noodles_bgzf::io::Reader::new(std::io::BufReader::new(file)))
-        } else { Box::new(std::io::BufReader::new(file)) };
+        let reader = Box::new(open_text(path)
+            .map_err(|e| crate::Fatal::error(1, format!("Cannot open {}: {}", path, e)))?);
         Ok(VcfLines { reader, buf: Vec::with_capacity(piece), start: 0, eof: false, done: false, piece })
     }
 
     /// The lines of a BGZF file from the virtual position `at` (an index's offset of a line start)
-    /// to its end.
+    /// to its end. An error when no line starts there (the index is of another version of the file).
     pub(crate) fn open_at(path: &str, at: noodles_bgzf::VirtualPosition) -> std::io::Result<Self> {
+        use std::io::BufRead;
         let file = std::fs::File::open(path)
             .map_err(|e| crate::Fatal::error(1, format!("Cannot open {}: {}", path, e)))?;
         let mut bgzf = noodles_bgzf::io::Reader::new(std::io::BufReader::new(file));
-        bgzf.seek(at)?;
+        // To the block, and no further than its end: a direct seek past that would panic at the next read.
+        bgzf.seek(noodles_bgzf::VirtualPosition::from(at.compressed() << 16))?;
+        let within = usize::from(at.uncompressed());
+        let starts_a_line = within == 0 || bgzf.fill_buf()?.get(within - 1) == Some(&b'\n');
+        if !starts_a_line {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{path}: no line starts at the index's offset")));
+        }
+        bgzf.consume(within);
         Ok(VcfLines { reader: Box::new(bgzf), buf: Vec::with_capacity(LINE_PIECE), start: 0, eof: false, done: false, piece: LINE_PIECE })
+    }
+
+    /// [`Self::open_at`] an index's start of `contig`; `None` without one, or when no record of the
+    /// contig is there (the index is of another version of the file).
+    pub(crate) fn open_contig(path: &str, start: Option<noodles_bgzf::VirtualPosition>, contig: &str) -> Option<Self> {
+        let at = start?;
+        let mut first = Self::open_at(path, at).ok()?;
+        let line = first.next_line().ok()??;
+        if line.split(|&b| b == b'\t').next() != Some(contig.as_bytes()) { return None; }
+        Self::open_at(path, at).ok()
     }
 
     /// Whether the stream is a BGZF-wrapped binary BCF (magic `BCF\2\2`), read through this
@@ -269,14 +278,6 @@ impl VcfLines {
 }
 
 
-/// The lines of a VCF text buffer without their terminator, `\n` or `\r\n`: a
-/// Windows-saved VCF otherwise leaves `\r` on the last sample's genotype (read as
-/// a no-call) and on the last sample name. htslib and Beagle strip it too.
-#[cfg(test)]
-fn text_lines(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
-    raw.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-}
-
 /// Core fields of one VCF data line, borrowed from the line buffer. `gt_region`
 /// is the raw bytes of fields 9+ (per-sample columns), to be handed to
 /// [`parse_gt_raw`].
@@ -295,6 +296,8 @@ pub(crate) struct VcfFields<'a> {
     /// Position of GT among the record's FORMAT subfields (`None`: no GT). The VCF
     /// specification puts it first; a file that does not is read by the key.
     pub(crate) gt_index: Option<usize>,
+    /// Position of PSL (VCFv4.4), whose alleles each name their own phase set.
+    psl_index: Option<usize>,
     /// The caller filtered the record: FILTER is set and is not PASS ([`input_filter_missing`]).
     failed: bool,
 }
@@ -320,7 +323,7 @@ pub fn likelihoods_filter_missing() -> bool {
 }
 
 /// Every call of a filtered record read as missing (unless `--input-filter keep`).
-fn as_missing(raw: &mut [[u8; 2]], unph: &mut Vec<u32>) {
+fn as_missing(raw: &mut [Raw], unph: &mut Vec<u32>) {
     for g in raw.iter_mut() { *g = [RAW_MISSING, RAW_MISSING]; }
     unph.clear();
 }
@@ -380,6 +383,7 @@ pub(crate) fn split_vcf_fields(line: &[u8]) -> Option<VcfFields<'_>> {
         multiallelic: alt_end < alt_field.len(),
         gt_region: &line[tabs[8] + 1..],
         gt_index: gt_position(&line[tabs[7] + 1..tabs[8]]),
+        psl_index: line[tabs[7] + 1..tabs[8]].split(|&b| b == b':').position(|k| k == b"PSL"),
         failed: filter_failed(&line[tabs[5] + 1..tabs[6]]),
     })
 }
@@ -392,12 +396,13 @@ pub(crate) fn split_vcf_fields(line: &[u8]) -> Option<VcfFields<'_>> {
 pub const GT_MISSING: u8 = 3;
 
 /// Allele index of a missing allele (`.`) in a raw genotype from [`parse_gt_raw`].
-const RAW_MISSING: u8 = u8::MAX;
+const RAW_MISSING: u16 = u16::MAX;
 
-/// Parse the per-sample GT region (VCF fields 9+) into RAW `[a0, a1]` allele
-/// indexes: 0 = REF, k = the k-th ALT (clamped to 254), [`RAW_MISSING`] for `.`.
-/// The caller projects them onto one ALT ([`project_alt`]) or onto any-ALT
-/// ([`project_any_alt`]).
+/// A call's two allele indexes: 0 = REF, k = the k-th ALT, [`RAW_MISSING`].
+type Raw = [u16; 2];
+
+/// A call as [`Raw`] allele indexes. The caller projects them onto one ALT ([`project_alt`])
+/// or onto any-ALT ([`project_any_alt`]).
 ///
 /// A HAPLOID call (one allele, no separator: male chrX/Y, MT) is read as the
 /// homozygote `[a, a]`, as Beagle reads it (VcfRecGTParser) and as
@@ -410,65 +415,39 @@ const RAW_MISSING: u8 = u8::MAX;
 /// result must not depend on how a file happens to list them (a file derived from phased
 /// data keeps the true phase in that order, and the phasing would start from it).
 ///
-/// Pushes onto `unphased` the index of every sample whose diploid heterozygote is written
-/// with `/`: the run needs phasing exactly when some sample carries one at a panel site.
+/// Pushes onto `unphased` the index `s` of a sample whose diploid heterozygote is unphased:
+/// the run needs phasing exactly when some sample carries one at a panel site.
 /// The caller clears it per record. (The decision used to
 /// come from the first 10 GT fields of the file, so a file opening with `|`
 /// homozygotes or haploid MT/Y records skipped phasing for the whole run and
 /// wrote every unphased het in text order.)
-fn parse_gt_raw(
-    gt_region: &[u8],
-    n_samples: usize,
-    gt_index: Option<usize>,
-    unphased: &mut Vec<u32>,
-) -> Vec<[u8; 2]> {
-    let mut var_gts = Vec::with_capacity(n_samples);
-    let mut field_start = 0;
-    let keep_order = unphased_input_order();
-    // One allele token -> raw index; '.'/empty/non-numeric -> RAW_MISSING.
-    let allele_of = |s: &[u8]| -> u8 {
-        if s.is_empty() || s == b"." { return RAW_MISSING; }
-        let mut v: u32 = 0;
-        for &c in s {
-            if c.is_ascii_digit() { v = (v * 10 + (c - b'0') as u32).min(254); } else { return RAW_MISSING; }
-        }
-        v as u8
-    };
-    for s in 0..n_samples {
-        let field_end = gt_region[field_start..]
-            .iter()
-            .position(|&b| b == b'\t')
-            .map(|p| field_start + p)
-            .unwrap_or(gt_region.len());
-        let field = &gt_region[field_start..field_end];
-        let gt = match gt_index {
-            Some(0) => &field[..field.iter().position(|&b| b == b':').unwrap_or(field.len())],
-            Some(k) => nth_subfield(field, k).unwrap_or(b""),
-            None => b"",
-        };
-
-        // Locate the '/'|'|' separator by scanning — allele indices can be
-        // multi-digit at multiallelic sites, so it is not always at byte 1.
-        let pair = if gt.is_empty() {
-            [RAW_MISSING, RAW_MISSING]
-        } else if let Some(i) = gt.iter().position(|&b| b == b'/' || b == b'|') {
-            let (a0, a1) = (allele_of(&gt[..i]), allele_of(&gt[i + 1..]));
-            if gt[i] == b'/' && a0 != a1 && a0 != RAW_MISSING && a1 != RAW_MISSING {
-                unphased.push(s as u32);
-                if keep_order { [a0, a1] } else { [a0.min(a1), a0.max(a1)] }
-            } else {
-                [a0, a1]
-            }
-        } else {
-            let a = allele_of(gt);
-            [a, a] // haploid
-        };
-        var_gts.push(pair);
-
-        field_start = if field_end < gt_region.len() { field_end + 1 } else { gt_region.len() };
-    }
-    var_gts
+fn raw_pair(call: Call, s: usize, unphased: &mut Vec<u32>) -> Raw {
+    let code = |a: Option<usize>| a.and_then(|a| u16::try_from(a).ok()).unwrap_or(RAW_MISSING);
+    let a0 = code(call.first);
+    let Some(second) = call.second else { return [a0, a0] };
+    let a1 = code(second);
+    if call.phased || a0 == a1 || a0 == RAW_MISSING || a1 == RAW_MISSING { return [a0, a1]; }
+    unphased.push(s as u32);
+    if unphased_input_order() { [a0, a1] } else { [a0.min(a1), a0.max(a1)] }
 }
+
+/// The record's calls, one [`raw_pair`] per sample. A VCFv4.4 call that starts with its phase and
+/// names its phase sets in PSL (`|1|0` with `H1,H2`) has no phase relative to the other records',
+/// so it is read as unphased.
+fn parse_gt_raw(f: &VcfFields, header: &VcfHeader, unphased: &mut Vec<u32>) -> Vec<Raw> {
+    let n_alts = f.alts.split(',').count();
+    let mut samples = f.gt_region.split(|&b| b == b'\t');
+    (0..header.samples.len()).map(|s| {
+        let sample = samples.next().unwrap_or(b"");
+        let gt = f.gt_index.and_then(|k| nth_subfield(sample, k)).unwrap_or(b"");
+        let mut call = Call::parse(gt, n_alts, header.leading_phase);
+        call.phased &= !(matches!(gt, [b'/' | b'|', ..]) && f.psl_index.and_then(|k| nth_subfield(sample, k)).is_some_and(names_phase_set));
+        raw_pair(call, s, unphased)
+    }).collect()
+}
+
+/// Whether a PS or PSL value names a phase set (it is not missing for every allele).
+pub(crate) fn names_phase_set(v: &[u8]) -> bool { v.iter().any(|b| !b".,".contains(b)) }
 
 /// `SELPHI_UNPHASED_INPUT_ORDER=1` keeps an unphased het's alleles in the order the file
 /// lists them, for A/B comparisons.
@@ -477,27 +456,18 @@ fn unphased_input_order() -> bool {
     *V.get_or_init(|| crate::config::is_one("SELPHI_UNPHASED_INPUT_ORDER"))
 }
 
-/// Project raw genotypes onto ALT `k` in place: 1 where the allele is ALT `k`,
-/// 0 for REF or any other ALT (the `bcftools norm -m-` convention for a split
-/// multi-allelic record), [`GT_MISSING`] where missing.
-fn project_alt(gts: &mut [[u8; 2]], k: u8) {
-    for g in gts.iter_mut() {
-        for a in g.iter_mut() {
-            *a = if *a == RAW_MISSING { GT_MISSING } else { (*a == k) as u8 };
-        }
-    }
+/// Each allele of the raw genotypes as `code` gives it, [`GT_MISSING`] where missing.
+fn project(raw: &[Raw], code: impl Fn(u16) -> u8) -> Vec<[u8; 2]> {
+    raw.iter().map(|g| g.map(|a| if a == RAW_MISSING { GT_MISSING } else { code(a) })).collect()
 }
 
-/// Project raw genotypes onto REF vs any ALT in place (cohort readers, which keep
-/// the first ALT of a multi-allelic record): ALT index >= 1 -> 1, missing ->
-/// [`GT_MISSING`].
-fn project_any_alt(gts: &mut [[u8; 2]]) {
-    for g in gts.iter_mut() {
-        for a in g.iter_mut() {
-            *a = if *a == RAW_MISSING { GT_MISSING } else { (*a).min(1) };
-        }
-    }
-}
+/// Raw genotypes projected onto ALT `k`: 1 where the allele is ALT `k`, 0 for REF or any other
+/// ALT (the `bcftools norm -m-` convention for a split multi-allelic record).
+fn project_alt(raw: &[Raw], k: usize) -> Vec<[u8; 2]> { project(raw, |a| (usize::from(a) == k) as u8) }
+
+/// Raw genotypes projected onto REF vs any ALT (cohort readers, which keep the first ALT of a
+/// multi-allelic record): ALT index >= 1 -> 1.
+fn project_any_alt(raw: &[Raw]) -> Vec<[u8; 2]> { project(raw, |a| (a > 0) as u8) }
 
 /// One imputation-target record as biallelic markers: the record itself, or one
 /// marker per ALT allele for a multi-allelic record (split as `bcftools norm -m-`
@@ -526,8 +496,14 @@ pub fn allele_upper(a: &str) -> String {
     }
 }
 
+/// Whether two alleles are one: bases in either case, anything else (a symbolic allele, a
+/// breakend's contig) as written.
+fn same_allele(a: &str, b: &str) -> bool {
+    a == b || (a.eq_ignore_ascii_case(b) && a.bytes().all(|b| b.is_ascii_alphabetic() || b == b'*'))
+}
+
 fn push_target_record(
-    chrom: &str, pos: i64, ref_allele: &str, alts: &[&str], mut raw: Vec<[u8; 2]>,
+    chrom: &str, pos: i64, ref_allele: &str, alts: &[&str], mut raw: Vec<Raw>,
     hash_alleles: bool, unphased: &[u32], markers: &mut Vec<TargetMarker>, genotypes: &mut Vec<Vec<[u8; 2]>>,
 ) {
     // A gVCF reference placeholder makes no marker, and a call of it is unknown, not REF.
@@ -562,15 +538,12 @@ fn push_target_record(
     };
     if let [alt] = alts {
         if is_ref_symbolic(alt) { return; }
-        project_alt(&mut raw, 1);
-        push(alt, raw);
+        push(alt, project_alt(&raw, 1));
         return;
     }
     for (k, alt) in alts.iter().enumerate() {
         if alt.is_empty() || *alt == "." || is_ref_symbolic(alt) { continue; }
-        let mut g = raw.clone();
-        project_alt(&mut g, (k + 1).min(254) as u8);
-        push(alt, g);
+        push(alt, project_alt(&raw, k + 1));
     }
 }
 
@@ -615,20 +588,11 @@ pub fn read_cohort_vcf(
     let mut genotypes: Vec<Vec<[u8; 2]>> = Vec::new();
     let mut unphased_het = false;
     let mut unph: Vec<u32> = Vec::new();
-    let mut sample_names: Vec<String> = Vec::new();
+    let mut header = VcfHeader::new(path);
     let mut n_multiallelic = 0usize;
 
     while let Some(line) = lines.next_line()? {
-        if line.is_empty() || line.starts_with(b"##") { continue; }
-        if line.starts_with(b"#CHROM") {
-            let fields: Vec<&[u8]> = line.split(|&b| b == b'\t').collect();
-            if fields.len() > 9 {
-                sample_names = fields[9..].iter()
-                    .map(|f| std::str::from_utf8(f).unwrap_or("").to_string())
-                    .collect();
-            }
-            continue;
-        }
+        if !header.is_record(line)? { continue; }
         let Some(f) = split_vcf_fields(line) else { continue };
         if f.multiallelic { n_multiallelic += 1; }
         // Panel phasing treats the cohort as biallelic (first ALT kept); the GT
@@ -643,19 +607,17 @@ pub fn read_cohort_vcf(
         // very often handed over as .vcf.gz, that made the panel no-call fix inert
         // on the most common input format while it worked on .bcf.
         unph.clear();
-        let mut gts = parse_gt_raw(f.gt_region, sample_names.len(), f.gt_index, &mut unph);
+        genotypes.push(project_any_alt(&parse_gt_raw(&f, &header, &mut unph)));
         unphased_het |= !unph.is_empty();
-        project_any_alt(&mut gts);
-        genotypes.push(gts);
     }
 
-    if sample_names.is_empty() {
+    if header.samples.is_empty() {
         return Err(crate::Fatal::error(1, format!("No samples found in {}", path)).into());
     }
     if n_multiallelic > 0 {
         selphi_info!("  WARNING: {} multi-allelic sites — kept first ALT, genotypes binarised (ref vs any-alt). Split multiallelics beforehand for exact handling.", n_multiallelic);
     }
-    Ok((sample_names, markers, genotypes, !unphased_het))
+    Ok((header.samples, markers, genotypes, !unphased_het))
 }
 
 /// Stream a phased biallelic **VCF/VCF.gz** cohort straight into a row-major
@@ -673,20 +635,13 @@ pub fn read_cohort_vcf(
 pub fn read_cohort_phased_vcf_stream(
     path: &str,
 ) -> std::io::Result<(Vec<String>, Vec<TargetMarker>, Vec<u8>, usize, bool)> {
-    use std::io::{BufRead, BufReader};
-    let file = std::fs::File::open(path)
+    use std::io::BufRead;
+    let mut reader = open_text(path)
         .map_err(|e| crate::Fatal::error(1, format!("Cannot open {}: {}", path, e)))?;
-    let mut reader: Box<dyn BufRead> = if path.ends_with(".gz") {
-        Box::new(BufReader::with_capacity(1 << 20,
-            noodles_bgzf::io::Reader::new(BufReader::new(file))))
-    } else {
-        Box::new(BufReader::with_capacity(1 << 20, file))
-    };
 
-    let mut sample_names: Vec<String> = Vec::new();
+    let mut header = VcfHeader::new(path);
     let mut markers: Vec<TargetMarker> = Vec::new();
     let mut phased: Vec<u8> = Vec::new();
-    let mut n_haps = 0usize;
     let mut unphased_het = false;
     let mut unph: Vec<u32> = Vec::new();
     let mut n_multiallelic = 0usize;
@@ -699,16 +654,7 @@ pub fn read_cohort_phased_vcf_stream(
         if n == 0 { break; }
         if line.last() == Some(&b'\n') { line.pop(); }
         if line.last() == Some(&b'\r') { line.pop(); }
-        if line.is_empty() || line.starts_with(b"##") { continue; }
-        if line.starts_with(b"#CHROM") {
-            let fields: Vec<&[u8]> = line.split(|&b| b == b'\t').collect();
-            if fields.len() > 9 {
-                sample_names = fields[9..].iter()
-                    .map(|f| std::str::from_utf8(f).unwrap_or("").to_string()).collect();
-                n_haps = sample_names.len() * 2;
-            }
-            continue;
-        }
+        if !header.is_record(&line)? { continue; }
         let Some(f) = split_vcf_fields(&line) else { continue };
         if f.multiallelic { n_multiallelic += 1; }
         markers.push(TargetMarker {
@@ -718,23 +664,23 @@ pub fn read_cohort_phased_vcf_stream(
         });
         // Same GT binarisation as read_cohort_vcf; fold the missing sentinel to 0.
         unph.clear();
-        let mut gts = parse_gt_raw(f.gt_region, sample_names.len(), f.gt_index, &mut unph);
+        let gts = project_any_alt(&parse_gt_raw(&f, &header, &mut unph));
         unphased_het |= !unph.is_empty();
-        project_any_alt(&mut gts);
-        phased.reserve(n_haps);
+        phased.reserve(2 * gts.len());
         for g in &gts {
             phased.push(if g[0] > 1 { 0 } else { g[0] });
             phased.push(if g[1] > 1 { 0 } else { g[1] });
         }
     }
 
-    if sample_names.is_empty() {
+    if header.samples.is_empty() {
         return Err(crate::Fatal::error(1, format!("No samples found in {}", path)).into());
     }
     if n_multiallelic > 0 {
         selphi_info!("  WARNING: {} multi-allelic sites — kept first ALT, genotypes binarised (ref vs any-alt). Split multiallelics beforehand for exact handling.", n_multiallelic);
     }
-    Ok((sample_names, markers, phased, n_haps, !unphased_het))
+    let n_haps = 2 * header.samples.len();
+    Ok((header.samples, markers, phased, n_haps, !unphased_het))
 }
 
 // ---------------------------------------------------------------------------
@@ -752,7 +698,6 @@ fn read_target_bcf(
 ) -> std::io::Result<(Vec<String>, Vec<TargetMarker>, Vec<Vec<[u8; 2]>>, bool)> {
     use noodles_bcf as bcf;
     use noodles_vcf::variant::record_buf::samples::sample::Value;
-    use noodles_vcf::variant::record::samples::series::value::genotype::Phasing;
 
     let mut reader = bcf::io::reader::Builder::default().build_from_path(path)
         .map_err(|e| crate::Fatal::error(1, format!("Cannot open BCF {}: {}", path, e)))?;
@@ -768,12 +713,10 @@ fn read_target_bcf(
     let mut unphased_het = false;
     let mut unph: Vec<u32> = Vec::new();
     let mut n_multiallelic = 0usize;
-    // Allele index -> raw code of parse_gt_raw (missing = RAW_MISSING, clamped to 254).
-    let code = |p: Option<usize>| p.map(|p| p.min(254) as u8).unwrap_or(RAW_MISSING);
     let (filter_missing, mut n_filtered) = (input_filter_missing(), 0usize);
 
     for result in reader.record_bufs(&header) {
-        let rec = match result { Ok(r) => r, Err(_) => continue };
+        let rec = result.map_err(|e| crate::Fatal::error(1, format!("Reading the BCF {} failed: {}", path, e)))?;
         let pos = match rec.variant_start() { Some(p) => usize::from(p) as i64, None => continue };
         if pos < 1 { continue; }
         let alts: Vec<&str> = rec.alternate_bases().as_ref().iter().map(|a| a.as_str()).collect();
@@ -788,29 +731,11 @@ fn read_target_bcf(
         let mut raw = Vec::with_capacity(sample_names.len());
         unph.clear();
         for (si, sample) in rec.samples().values().enumerate() {
-            let pair = match sample.get("GT").flatten() {
-                Some(Value::Genotype(gt)) => {
-                    let al = gt.as_ref();
-                    let a0 = al.first().map(|a| code(a.position())).unwrap_or(RAW_MISSING);
-                    match al.get(1) {
-                        // Haploid: the homozygote, as in parse_gt_raw.
-                        None => [a0, a0],
-                        Some(a) => {
-                            let a1 = code(a.position());
-                            if a.phasing() != Phasing::Phased && a0 != a1
-                                && a0 != RAW_MISSING && a1 != RAW_MISSING {
-                                // Unphased het: allele-index order, as in parse_gt_raw.
-                                unph.push(si as u32);
-                                if unphased_input_order() { [a0, a1] } else { [a0.min(a1), a0.max(a1)] }
-                            } else {
-                                [a0, a1]
-                            }
-                        }
-                    }
-                }
-                _ => [RAW_MISSING, RAW_MISSING],
+            let call = match sample.get("GT").flatten() {
+                Some(Value::Genotype(gt)) => Call::from_genotype(gt, alts.len()),
+                _ => Call::parse(b"", 0, false),
             };
-            raw.push(pair);
+            raw.push(raw_pair(call, si, &mut unph));
         }
         if !capture_id && filter_missing && filters_failed(rec.filters().as_ref().iter().map(String::as_str)) {
             as_missing(&mut raw, &mut unph);
@@ -819,13 +744,12 @@ fn read_target_bcf(
         unphased_het |= !unph.is_empty();
         if capture_id {
             // Cohort (panel phasing): first ALT, REF vs any ALT, variant ID kept.
-            project_any_alt(&mut raw);
             let id = rec.ids().as_ref().iter().next().cloned().unwrap_or_else(|| ".".to_string());
             markers.push(TargetMarker {
                 chrom, pos, ref_allele, alt_allele: alts[0].to_string(),
                 ref_hash: String::new(), alt_hash: String::new(), id, unphased_het: false,
             });
-            genotypes.push(raw);
+            genotypes.push(project_any_alt(&raw));
         } else {
             push_target_record(&chrom, pos, &ref_allele, &alts, raw, hash_alleles, &unph, &mut markers, &mut genotypes);
         }
@@ -852,6 +776,7 @@ pub fn read_target_vcf(
         !srp.ids[0].contains(first_ref)
     };
 
+    warn_no_eof(path);
     // Real (binary) BCF → noodles decoder; the byte-scan below only handles VCF
     // text. Dispatch on extension first (avoids a double decompress), then sniff.
     if path.ends_with(".bcf") {
@@ -868,26 +793,16 @@ pub fn read_target_vcf(
     let mut genotypes: Vec<Vec<[u8; 2]>> = Vec::new();
     let mut unphased_het = false;
     let mut unph: Vec<u32> = Vec::new();
-    let mut sample_names: Vec<String> = Vec::new();
+    let mut header = VcfHeader::new(path);
     let mut n_multiallelic = 0usize;
     let (filter_missing, mut n_filtered) = (input_filter_missing(), 0usize);
 
     // Parse from byte buffer — zero per-line allocations
     while let Some(line) = lines.next_line()? {
-        if line.is_empty() || line.starts_with(b"##") { continue; }
-        if line.starts_with(b"#CHROM") {
-            let fields: Vec<&[u8]> = line.split(|&b| b == b'\t').collect();
-            if fields.len() > 9 {
-                sample_names = fields[9..].iter()
-                    .map(|f| std::str::from_utf8(f).unwrap_or("").to_string())
-                    .collect();
-            }
-            continue;
-        }
-
+        if !header.is_record(line)? { continue; }
         let Some(f) = split_vcf_fields(line) else { continue };
         unph.clear();
-        let mut raw_gt = parse_gt_raw(f.gt_region, sample_names.len(), f.gt_index, &mut unph);
+        let mut raw_gt = parse_gt_raw(&f, &header, &mut unph);
         if f.failed && filter_missing { as_missing(&mut raw_gt, &mut unph); n_filtered += 1; }
         unphased_het |= !unph.is_empty();
         if f.multiallelic {
@@ -899,7 +814,7 @@ pub fn read_target_vcf(
         }
     }
 
-    if sample_names.is_empty() {
+    if header.samples.is_empty() {
         return Err(crate::Fatal::error(1, format!("No samples found in {}", path)).into());
     }
     if n_multiallelic > 0 {
@@ -907,7 +822,7 @@ pub fn read_target_vcf(
     }
     log_filtered(n_filtered);
 
-    Ok((sample_names, markers, genotypes, !unphased_het))
+    Ok((header.samples, markers, genotypes, !unphased_het))
 }
 
 // ---------------------------------------------------------------------------
@@ -1707,8 +1622,8 @@ pub fn intersect_variants(
             let hash_match = p_ref == targets[ti].ref_hash
                 && p_alt == targets[ti].alt_hash;
             let plain_match = !hash_match
-                && p_ref == targets[ti].ref_allele
-                && p_alt == targets[ti].alt_allele;
+                && same_allele(p_ref, &targets[ti].ref_allele)
+                && same_allele(p_alt, &targets[ti].alt_allele);
             if hash_match || plain_match {
                 matched = true;
                 if dups.first(tpos, rj) {
@@ -1774,6 +1689,7 @@ pub fn intersect_variants(
 pub fn read_target_vcf_multi_chr(
     path: &str,
 ) -> std::io::Result<(Vec<String>, std::collections::BTreeMap<String, (Vec<TargetMarker>, Vec<Vec<[u8; 2]>>)>, bool)> {
+    warn_no_eof(path);
     type ByChr = std::collections::BTreeMap<String, (Vec<TargetMarker>, Vec<Vec<[u8; 2]>>)>;
     // Real binary BCF → noodles decoder, then partition by chromosome.
     let partition = |samples: Vec<String>, markers: Vec<TargetMarker>, gts: Vec<Vec<[u8; 2]>>, phased: bool| {
@@ -1803,25 +1719,15 @@ pub fn read_target_vcf_multi_chr(
     let mut all_genotypes: Vec<Vec<[u8; 2]>> = Vec::new();
     let mut unphased_het = false;
     let mut unph: Vec<u32> = Vec::new();
-    let mut sample_names: Vec<String> = Vec::new();
+    let mut header = VcfHeader::new(path);
     let mut n_multiallelic = 0usize;
     let (filter_missing, mut n_filtered) = (input_filter_missing(), 0usize);
 
     while let Some(line) = lines.next_line()? {
-        if line.is_empty() || line.starts_with(b"##") { continue; }
-        if line.starts_with(b"#CHROM") {
-            let fields: Vec<&[u8]> = line.split(|&b| b == b'\t').collect();
-            if fields.len() > 9 {
-                sample_names = fields[9..].iter()
-                    .map(|f| std::str::from_utf8(f).unwrap_or("").to_string())
-                    .collect();
-            }
-            continue;
-        }
-
+        if !header.is_record(line)? { continue; }
         let Some(f) = split_vcf_fields(line) else { continue };
         unph.clear();
-        let mut raw_gt = parse_gt_raw(f.gt_region, sample_names.len(), f.gt_index, &mut unph);
+        let mut raw_gt = parse_gt_raw(&f, &header, &mut unph);
         if f.failed && filter_missing { as_missing(&mut raw_gt, &mut unph); n_filtered += 1; }
         unphased_het |= !unph.is_empty();
         if f.multiallelic {
@@ -1831,6 +1737,9 @@ pub fn read_target_vcf_multi_chr(
         } else {
             push_target_record(f.chrom, f.pos, f.ref_allele, &[f.alt_allele], raw_gt, false, &unph, &mut all_markers, &mut all_genotypes);
         }
+    }
+    if header.samples.is_empty() {
+        return Err(crate::Fatal::error(1, format!("No samples found in {}", path)).into());
     }
     log_filtered(n_filtered);
 
@@ -1848,7 +1757,7 @@ pub fn read_target_vcf_multi_chr(
         selphi_info!("  {} multi-allelic target record(s) split into one biallelic marker per ALT (bcftools norm -m- convention)", n_multiallelic);
     }
 
-    Ok((sample_names, by_chr, !unphased_het))
+    Ok((header.samples, by_chr, !unphased_het))
 }
 
 fn strip_chr_prefix(s: &str) -> &str {
@@ -2047,32 +1956,75 @@ mod allele_match_tests {
         assert_eq!(d.n_dropped, 1);
     }
 
+    /// The calls of a `C>T,G` record whose sample columns are `region`.
+    fn calls(region: &[u8], n_samples: usize, unphased: &mut Vec<u32>) -> Vec<Raw> {
+        let line = [b"22\t100\t.\tC\tT,G\t.\t.\t.\tGT:PSL\t", region].concat();
+        parse_gt_raw(&split_vcf_fields(&line).unwrap(), &VcfHeader::of_samples(n_samples), unphased)
+    }
+
+    #[test]
+    fn a_call_that_names_its_phase_sets_is_unphased_and_one_of_an_unlisted_allele_missing() {
+        let mut u = Vec::new();
+        let raw = calls(b"1|0:H1,H2\t/1|0:.,H2\t|1|0:.,.\t3/3\t0/3", 5, &mut u);
+        assert_eq!(raw, vec![[1, 0], [0, 1], [1, 0], [RAW_MISSING, RAW_MISSING], [0, RAW_MISSING]]);
+        assert_eq!(u, vec![1]);
+        // An allele past 8 bits is its own ALT and no other, and an ALT of a reference cohort.
+        let far = [raw_pair(Call { first: Some(300), second: Some(Some(44)), phased: true }, 0, &mut u)];
+        assert_eq!((project_alt(&far, 300), project_alt(&far, 44), project_any_alt(&far)), (vec![[1, 0]], vec![[0, 1]], vec![[1, 1]]));
+    }
+
+    #[test]
+    fn alleles_match_in_either_case_and_contig_names_as_written() {
+        assert!(same_allele("a", "A") && same_allele("ACgt", "acGT") && same_allele("*", "*"));
+        assert!(!same_allele("A", "C") && !same_allele("A[chrUn_KI1:5[", "A[chrUn_ki1:5[") && !same_allele("<Del>", "<DEL>"));
+    }
+
+    #[test]
+    fn a_damaged_bcf_record_is_an_error() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.bcf");
+        let header: noodles_vcf::Header = "##fileformat=VCFv4.3\n##contig=<ID=22>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n".parse().unwrap();
+        let mut w = noodles_bcf::io::Writer::new(Vec::new());
+        w.write_header(&header).unwrap();
+        w.try_finish().unwrap();
+        let mut raw = Vec::new();
+        noodles_bgzf::io::Reader::new(&w.get_ref().get_ref()[..]).read_to_end(&mut raw).unwrap();
+        let read = |raw: &[u8]| {
+            let mut w = noodles_bgzf::io::Writer::new(std::fs::File::create(&path).unwrap());
+            w.write_all(raw).unwrap();
+            w.finish().unwrap();
+            read_target_bcf(path.to_str().unwrap(), false, false)
+        };
+        assert_eq!(read(&raw).unwrap().0, ["S"]);
+        // A record of 100 + 0 bytes, of which the file has three.
+        raw.extend([100, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3]);
+        assert!(read(&raw).unwrap_err().to_string().contains("Reading the BCF"));
+    }
+
     #[test]
     fn gt_parsing_haploid_phase_and_split() {
         let mut unph: Vec<u32> = Vec::new();
         // haploid ALT, haploid REF, phased het, unphased hom, missing
-        let raw = parse_gt_raw(b"1\t0:5\t0|1\t1/1\t./.", 5, Some(0), &mut unph);
+        let raw = calls(b"1\t0:5\t0|1\t1/1\t./.", 5, &mut unph);
         assert_eq!(raw, vec![[1, 1], [0, 0], [0, 1], [1, 1], [RAW_MISSING, RAW_MISSING]]);
         assert!(unph.is_empty(), "no het is written with '/'");
-        let raw = parse_gt_raw(b"1/0\t0|0", 2, Some(0), &mut unph);
+        let raw = calls(b"1/0\t0|0", 2, &mut unph);
         assert_eq!(raw, vec![[0, 1], [0, 0]], "an unphased het is stored in allele order");
         assert_eq!(unph, vec![0], "an unphased het asks for phasing, and names its sample");
         // The listed order of an unphased het never reaches the result; a phased one keeps it.
         let mut u = Vec::new();
-        assert_eq!(parse_gt_raw(b"0/1\t1/0\t2/1\t1/2\t1|0\t2|1", 6, Some(0), &mut u),
+        assert_eq!(calls(b"0/1\t1/0\t2/1\t1/2\t1|0\t2|1", 6, &mut u),
                    vec![[0, 1], [0, 1], [1, 2], [1, 2], [1, 0], [2, 1]]);
         // half-missing is not a het
         let mut unph2 = Vec::new();
-        parse_gt_raw(b"./1", 1, Some(0), &mut unph2);
+        calls(b"./1", 1, &mut unph2);
         assert!(unph2.is_empty());
         // multi-allelic split: 0/2 carries ALT 2 only; 1/2 one copy of each
-        let raw = parse_gt_raw(b"0/2\t1|2\t2\t.", 4, Some(0), &mut unph);
-        let mut a1 = raw.clone(); project_alt(&mut a1, 1);
-        let mut a2 = raw.clone(); project_alt(&mut a2, 2);
-        assert_eq!(a1, vec![[0, 0], [1, 0], [0, 0], [GT_MISSING, GT_MISSING]]);
-        assert_eq!(a2, vec![[0, 1], [0, 1], [1, 1], [GT_MISSING, GT_MISSING]]);
-        let mut any = raw; project_any_alt(&mut any);
-        assert_eq!(any, vec![[0, 1], [1, 1], [1, 1], [GT_MISSING, GT_MISSING]]);
+        let raw = calls(b"0/2\t1|2\t2\t.", 4, &mut unph);
+        assert_eq!(project_alt(&raw, 1), vec![[0, 0], [1, 0], [0, 0], [GT_MISSING, GT_MISSING]]);
+        assert_eq!(project_alt(&raw, 2), vec![[0, 1], [0, 1], [1, 1], [GT_MISSING, GT_MISSING]]);
+        assert_eq!(project_any_alt(&raw), vec![[0, 1], [1, 1], [1, 1], [GT_MISSING, GT_MISSING]]);
     }
 
     #[test]
@@ -2081,7 +2033,7 @@ mod allele_match_tests {
         let dir = tempfile::tempdir().unwrap();
         let long = "x".repeat(100);
         for text in [format!("##a\r\n#CHROM\tPOS\n22\t1\r\n{long}\n\n22\t2"), format!("a\nb\n{long}\r\n")] {
-            let want: Vec<Vec<u8>> = text_lines(text.as_bytes()).map(<[u8]>::to_vec).collect();
+            let want: Vec<Vec<u8>> = crate::io::vcf_text::text_lines(text.as_bytes()).map(<[u8]>::to_vec).collect();
             let plain = dir.path().join("t.vcf");
             std::fs::write(&plain, &text).unwrap();
             let gz = dir.path().join("t.vcf.gz");
@@ -2107,7 +2059,7 @@ mod allele_match_tests {
     #[test]
     fn crlf_lines_are_trimmed() {
         let raw = b"#CHROM\tPOS\r\n22\t1\r\n22\t2\n";
-        let lines: Vec<&[u8]> = text_lines(raw).collect();
+        let lines: Vec<&[u8]> = crate::io::vcf_text::text_lines(raw).collect();
         assert_eq!(lines, vec![&b"#CHROM\tPOS"[..], b"22\t1", b"22\t2", b""]);
     }
 
@@ -2117,11 +2069,11 @@ mod allele_match_tests {
         let f = split_vcf_fields(line).unwrap();
         assert_eq!(f.gt_index, Some(2));
         let mut unph = Vec::new();
-        let raw = parse_gt_raw(f.gt_region, 3, f.gt_index, &mut unph);
+        let raw = parse_gt_raw(&f, &VcfHeader::of_samples(3), &mut unph);
         assert_eq!(raw, vec![[0, 1], [1, 1], [RAW_MISSING, RAW_MISSING]]);
         let none = split_vcf_fields(b"22\t100\t.\tC\tT\t.\t.\t.\tGP\t0.9,0.1,0").unwrap();
         assert_eq!(none.gt_index, None);
-        assert_eq!(parse_gt_raw(none.gt_region, 1, none.gt_index, &mut unph), vec![[RAW_MISSING, RAW_MISSING]]);
+        assert_eq!(parse_gt_raw(&none, &VcfHeader::of_samples(1), &mut unph), vec![[RAW_MISSING, RAW_MISSING]]);
         assert_eq!(gt_position(b"GT"), Some(0));
         assert_eq!(gt_position(b"GTX:GT"), Some(1));
     }
@@ -2131,7 +2083,7 @@ mod allele_match_tests {
         let line = b"22\t100\t.\tC\tT,G\t.\t.\t.\tGT\t0/2";
         let f = split_vcf_fields(line).unwrap();
         let mut unph = Vec::new();
-        let raw = parse_gt_raw(f.gt_region, 1, f.gt_index, &mut unph);
+        let raw = parse_gt_raw(&f, &VcfHeader::of_samples(1), &mut unph);
         let (mut m, mut g) = (Vec::new(), Vec::new());
         let alts: Vec<&str> = f.alts.split(',').collect();
         push_target_record(f.chrom, f.pos, f.ref_allele, &alts, raw, false, &unph, &mut m, &mut g);
@@ -2147,7 +2099,7 @@ mod allele_match_tests {
                           (&b"22\t200\t.\tC\tT,<NON_REF>\t.\t.\t.\tGT\t0/2"[..], 1)] {
             let f = split_vcf_fields(line).unwrap();
             let mut unph = Vec::new();
-            let raw = parse_gt_raw(f.gt_region, 1, f.gt_index, &mut unph);
+            let raw = parse_gt_raw(&f, &VcfHeader::of_samples(1), &mut unph);
             let alts: Vec<&str> = f.alts.split(',').collect();
             let (mut m, mut g) = (Vec::new(), Vec::new());
             push_target_record(f.chrom, f.pos, f.ref_allele, &alts, raw, false, &unph, &mut m, &mut g);

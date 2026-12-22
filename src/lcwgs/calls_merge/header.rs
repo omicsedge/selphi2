@@ -31,6 +31,8 @@ pub(super) struct CallsHeader {
     pub contigs: Vec<String>,
     /// The one sample column's name.
     pub sample: String,
+    /// [`crate::io::vcf_text::VcfHeader::leading_phase`].
+    pub leading_phase: bool,
     /// FORMAT/GT is declared.
     has_gt: bool,
 }
@@ -79,7 +81,7 @@ impl CallsHeader {
         if lines.is_bcf().map_err(io_err)? {
             return Err(refuse(format!("{path} is a BCF; --calls reads a text VCF (plain or bgzipped)")));
         }
-        let mut h = CallsHeader { lines: Vec::new(), chrom_line: Vec::new(), contigs: Vec::new(), sample: String::new(), has_gt: false };
+        let mut h = CallsHeader { lines: Vec::new(), chrom_line: Vec::new(), contigs: Vec::new(), sample: String::new(), leading_phase: false, has_gt: false };
         let mut first = true;
         loop {
             let Some(line) = lines.next_line().map_err(io_err)? else {
@@ -89,6 +91,7 @@ impl CallsHeader {
                 return Err(refuse(format!("{path} is not a VCF (no ##fileformat line)")));
             }
             first = false;
+            if let Some(leading) = crate::io::vcf_text::fileformat_leading_phase(line) { h.leading_phase = leading; }
             if line.starts_with(b"#CHROM") {
                 let text = std::str::from_utf8(line).map_err(|_| refuse("the #CHROM line is not text"))?;
                 let cols: Vec<&str> = text.split('\t').collect();

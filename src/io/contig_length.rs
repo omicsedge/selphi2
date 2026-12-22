@@ -14,6 +14,7 @@
 //! accept but a strict parser would refuse still gives its lengths. Compressed means
 //! BGZF, as for every target reader (a plain-gzip file is not read).
 
+use crate::io::vcf_text::open_text;
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read};
 
@@ -224,7 +225,7 @@ impl InputContigLengths {
 
 /// The ID of a `##contig=<...>` line and its length, when its `length` field is a
 /// positive number.
-fn contig_id_and_length(line: &str) -> Option<(&str, Option<u64>)> {
+pub(crate) fn contig_id_and_length(line: &str) -> Option<(&str, Option<u64>)> {
     let body = line.strip_prefix("##contig=<")?.strip_suffix('>')?;
     let fields = top_level_fields(body);
     let id = fields.iter().find_map(|f| f.strip_prefix("ID=")).filter(|id| !id.is_empty())?;
@@ -277,14 +278,9 @@ fn read_contig_lines(path: &str) -> io::Result<Option<String>> { read_contig_lin
 /// [`read_contig_lines`] with the header bound `max_header` (tests use a small one).
 fn read_contig_lines_within(path: &str, max_header: u64) -> io::Result<Option<String>> {
     let invalid = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
-    let mut file = std::fs::File::open(path)?;
-    // Probes are read across short reads (a first BGZF block may hold a single byte) and
+    // The probe is read across short reads (a first BGZF block may hold a single byte) and
     // put back in front of the stream.
-    let magic = read_up_to(&mut file, 2)?;
-    let file = io::Cursor::new(magic.clone()).chain(file);
-    let mut raw: Box<dyn Read> = if magic == [0x1f, 0x8b] {
-        Box::new(noodles_bgzf::io::Reader::new(BufReader::new(file)))
-    } else { Box::new(BufReader::new(file)) };
+    let mut raw = open_text(path)?;
     let head = read_up_to(&mut raw, 5)?;
     let text: Box<dyn BufRead> = if head.starts_with(b"BCF\x02") {
         if head.len() < 5 { return Err(invalid("the BCF ends inside its magic")); }

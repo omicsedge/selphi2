@@ -154,6 +154,10 @@ fn main() {
                 selphi_step!("engine: ignored (not an imputation run)");
             }
         } else {
+            // Before the auto-route reads the input: a pipe can be read only once.
+            if args.phase_only && let Some(input) = args.input.as_deref() {
+                selphi::io::phase_only::check_input(input).unwrap_or_else(|e| crate::exit_on_io(&e, || selphi_error!("{}", e)));
+            }
             match engine {
                 cli::Engine::Auto => {
                     let (eff_lcwgs, eff_refine) = autoroute::resolve(
@@ -994,9 +998,11 @@ run per chromosome with a single-chr .srp2, or drop --phase-only");
     }
     let target_path = required(args.input.as_deref(), "--input is required");
     let output_path = required(args.out.as_deref(), "--out is required");
-    selphi::common::utils::refuse_overwrite(&[target_path], &[
-        // --phase-only always writes VCF.gz.
-        selphi::common::utils::out_path(Path::new(output_path), if args.bcf && !args.phase_only { "bcf" } else { "vcf.gz" })]).unwrap_or_else(|f| exit_with(&f));
+    // --phase-only always writes VCF.gz, and replaces its index of either kind.
+    let out = selphi::common::utils::out_path(Path::new(output_path), if args.bcf && !args.phase_only { "bcf" } else { "vcf.gz" });
+    let mut outputs = vec![out.clone()];
+    if args.phase_only { outputs.extend([".tbi", ".csi"].map(|x| selphi::io::phase_only::with_suffix(&out, x))); }
+    selphi::common::utils::refuse_overwrite(&[target_path], &outputs).unwrap_or_else(|f| exit_with(&f));
 
     // Auto-detect multi-chr SRP and delegate to native orchestrator
     if let Ok(3) = selphi::srp::multi_chr_reader::detect_srp_version(&args.refpanel) {

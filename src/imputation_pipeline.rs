@@ -928,8 +928,9 @@ fn load_and_intersect(args: &Args, target_path: &str, srp: &SrpReader) -> Loaded
     // written back as given and never phased (TargetMarker::unphased_het).
     let is_phased = file_phased || !target_idx.iter().any(|&ti| target_markers[ti].unphased_het);
     if is_phased && !file_phased {
+        let matched: std::collections::HashSet<usize> = target_idx.iter().copied().collect();
         selphi_step!("Every panel-matched record is phased: unphased heterozygotes only at {} unmatched record(s), written as given",
-            target_markers.iter().enumerate().filter(|(i, m)| m.unphased_het && !target_idx.contains(i)).count());
+            target_markers.iter().enumerate().filter(|(i, m)| m.unphased_het && !matched.contains(i)).count());
     }
     let matched_idx = target_idx.clone();
     let mut filled_typed = Vec::new();
@@ -1149,9 +1150,6 @@ pub fn run(args: &Args, target_path: &str, output_path: &str) {
         std::process::exit(2);
     }
 
-    if args.phase_only {
-        selphi::io::phase_only::refuse_bcf(target_path).unwrap_or_else(|e| crate::exit_on_io(&e, || selphi_error!("{}", e)));
-    }
     // 2-3. Read the target VCF + intersect against the panel (see `load_and_intersect`).
     let LoadedTarget {
         sample_names, target_markers, target_genotypes, is_phased,
