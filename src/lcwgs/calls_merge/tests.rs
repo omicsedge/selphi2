@@ -77,6 +77,7 @@ impl Fx {
         header.write(&mut hb, &[], "##SelphiCalls=<Test=1>").unwrap();
         w.header(&hb).unwrap();
         let mut sh = merge::Shared::default();
+        sh.parser.leading_phase = header.leading_phase;
         let cx = merge::Contig { pol: &pol, srp: &self.srp, out: &self.out, depth: &self.depth, fa: RefSlice::new(&self.seq, 0),
             contig, name: "chr22", region };
         merge::merge_contig(&cx, &mut sh, &mut reader, &mut w).map_err(|e| e.to_string())?;
@@ -117,6 +118,13 @@ fn ann(line: &str, src: &str, sac: &str, srd: &str) -> String {
     f[8].push_str(":SRC:SAC:SRD");
     f[9] = format!("{}:{src}:{sac}:{srd}", f[9]);
     f.join("\t")
+}
+
+#[test]
+fn a_record_is_indexed_over_its_end_and_its_ref() {
+    // bcftools norm -m+ can leave an END short of a merged record's REF.
+    let len = |info: &str| super::record::tbi_rlen_of(format!("22\t100\t.\tACG\tA\t.\tPASS\t{info}\tGT\t0/1").as_bytes(), 100, 1).unwrap();
+    assert_eq!([len("."), len("END=100"), len("END=7"), len("END=120")], [3, 3, 3, 21]);
 }
 
 #[test]
@@ -451,6 +459,25 @@ fn sample_columns_short_or_without_gt_and_haploid_calls() {
         sel(21, "G", "T", 1, 5, "nocall", ".", "30", "21", "0"),
         hap,
     ]);
+    // A GT that starts with its first allele's phase is the call it starts from VCFv4.4 on, and
+    // one that lost its first allele before.
+    let run = |version: &str, gt: &str| {
+        let text = format!("{}{}\n", HEADER.replace("VCFv4.2", version), rec(20, "A", "C", "PASS", gt, 40));
+        f.run_text(pol(), &text).unwrap().0.lines().filter(|l| !l.starts_with('#')).map(String::from).collect::<Vec<_>>()
+    };
+    assert_eq!(run("VCFv4.4", "/0/1"), run("VCFv4.4", "0/1").iter().map(|l| l.replace("\t0/1:40", "\t/0/1:40")).collect::<Vec<_>>());
+    assert!(run("VCFv4.2", "/1")[0].contains(":selphi:"), "Selphi's call, not the damaged one");
+}
+
+#[test]
+fn one_contig_is_read_wherever_the_file_has_it() {
+    let f = fx(R, &[(20, "A", "C", 0, 5)]);
+    let head = HEADER.replace("##INFO=<ID=END", "##contig=<ID=chr23,length=100>\n##INFO=<ID=END");
+    let (first, second) = (rec(20, "A", "C", "PASS", "0/1", 40), rec(20, "A", "C", "PASS", "1/1", 40).replace("chr22", "chr23"));
+    let rows = |text: String| f.run_text(pol(), &text).unwrap().0.lines().filter(|l| l.starts_with("chr22")).map(String::from).collect::<Vec<_>>();
+    let want = rows(format!("{head}{first}\n{second}\n"));
+    assert!(want[0].contains("0/1:40"));
+    assert_eq!(rows(format!("{head}{second}\n{first}\n")), want);
 }
 
 #[test]

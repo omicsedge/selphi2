@@ -30,9 +30,10 @@
 //! - Missing `PL` (uncovered site) returns flat `[0.5, 0.5]` HL — branchless
 //!   via LUT for "missing" sentinel (PL = -1 → entry 0.5).
 
+use crate::io::vcf_text::{open_packed, text_lines, unpack, warn_no_eof, without_cr, Call, Packing, VcfHeader};
 use std::io::Read;
 
-use crate::io::target_io::TargetMarker;
+use crate::io::target_io::{fast_parse_i64, TargetMarker};
 use crate::selphi_info;
 
 // ---------------------------------------------------------------------------
@@ -89,21 +90,9 @@ pub fn pl_to_hl(pl: [i32; 3]) -> [f32; 2] {
 // Byte-slice parsing helpers (zero-allocation)
 // ---------------------------------------------------------------------------
 
+/// A `PL`, `DP` or `GQ` value, -1 when it is not a number of 32 bits.
 #[inline]
-fn fast_parse_i32(bytes: &[u8]) -> i32 {
-    let mut n: i32 = 0;
-    let mut seen = false;
-    for &b in bytes {
-        let d = b.wrapping_sub(b'0');
-        if d < 10 {
-            n = n * 10 + d as i32;
-            seen = true;
-        } else if !(b == b' ' || b == b'\t' || b == b'+') {
-            return -1;
-        }
-    }
-    if seen { n } else { -1 }
-}
+fn fast_parse_i32(bytes: &[u8]) -> i32 { i32::try_from(fast_parse_i64(bytes)).unwrap_or(-1) }
 
 /// A haploid call's `PL` pair `[p0, p1]` as the diploid triple of the product form
 /// `L(a,b) ∝ h_a·h_b` (`[2p0, p0+p1, 2p1]`): the per-haplotype draw given the other
@@ -342,14 +331,6 @@ fn gq_pl(gt: &[Option<u32>], gq: i32, n_alleles: usize) -> Option<Vec<i32>> {
     }).collect())
 }
 
-/// A sample column's text without the `\r` of a CRLF line (its last column).
-fn no_cr(field: &[u8]) -> &[u8] { field.strip_suffix(b"\r").unwrap_or(field) }
-
-/// A text GT subfield's alleles (`.` as `None`).
-fn parse_gt_text(g: &[u8]) -> Vec<Option<u32>> {
-    g.split(|&b| b == b'/' || b == b'|').map(|a| std::str::from_utf8(a).ok()?.parse::<u32>().ok()).collect()
-}
-
 /// A GT:GQ sample's likelihoods for ALT `k` of a record split into one marker per ALT: its call
 /// projected on `k` (copies of `k` against any other allele), rebuilt with [`gq_pl`], so a `1/2` keeps
 /// its confidence at each ALT where the subset of the whole rebuilt `PL` would not.
@@ -366,7 +347,10 @@ struct SampleFields { pl: Option<Vec<i32>>, gt: Option<Vec<Option<u32>>>, dp: Op
 
 impl SampleFields {
     /// A GT:GQ file's sample without `PL` or `GL` of its own: its likelihoods are those its call stands for.
+    /// A heterozygote's `PL` of a haploid call's length is a damaged one, not a haploid call's.
     fn with_gq_pl(mut self, gq: bool, n_alleles: usize) -> Self {
+        if self.pl.as_ref().is_some_and(|p| p.len() == n_alleles)
+            && matches!(self.gt.as_deref(), Some([Some(a), Some(b)]) if a != b) { self.pl = None; }
         if gq && self.pl.is_none() {
             self.pl = self.gt.as_deref().zip(self.gq).and_then(|(gt, q)| gq_pl(gt, q, n_alleles));
             self.rebuilt = true;
@@ -521,6 +505,9 @@ fn parse_pl_bcf(path: &str, hash_alleles_against_srp: bool, keep: Option<&BlockS
                 let q = match sample.get("GQ").flatten() { Some(Value::Integer(q)) => Some(*q), _ => None };
                 gt.zip(q).and_then(|(gt, q)| gq_pl(&gt, q, 2)).as_deref().and_then(pl_list_field)
             } else { pl_opt };
+            // As SampleFields::with_gq_pl.
+            let het = || matches!(sample.get("GT").flatten(), Some(Value::Genotype(g)) if Call::from_genotype(g, 1).is_het());
+            let pl_opt = pl_opt.filter(|p| !p.1 || !het());
             if here && pl_opt.is_some_and(|p| p.1) { body.haploid_samples[s] = true; }
             let (_, glp, valid) = pl_to_hl_gl3(pl_opt.map(|p| p.0));
             if !valid { body.n_missing_pl += 1; }
@@ -636,29 +623,31 @@ pub fn covered_contigs(path: &str) -> std::io::Result<std::collections::HashSet<
 ///
 /// Pure-Rust: bgzf-decompress, scan, byte-slice parsing.
 pub fn parse_pl_vcf(path: &str, hash_alleles_against_srp: bool, keep: Option<&BlockSites>) -> std::io::Result<PlVcfResult> {
+    warn_no_eof(path);
     // Real (binary) BCF is parsed by noodles-bcf; the byte-scan below only
     // handles VCF text. Dispatch on extension first (common case, avoids a
     // double decompress), then content-sniff for a misnamed BCF.
     if path.ends_with(".bcf") {
         return parse_pl_bcf(path, hash_alleles_against_srp, keep);
     }
-    let is_gz = path.ends_with(".gz");
-    let file = std::fs::File::open(path)?;
+    let (packing, file) = open_packed(path)?;
 
     // The VCF in pieces cut at line ends (its BGZF blocks inflated on decoder threads, when the
     // process's thread limits leave room for them and a reader thread), each parsed as it
     // comes: memory holds one piece, not the decompressed file.
     let workers = rayon::current_num_threads().clamp(1, 4);
-    let held = is_gz.then(|| crate::common::threads::global().hold(workers + 1)).flatten();
-    let mut reader: Box<dyn Read> = if held.is_some() {
+    let held = (packing == Packing::Bgzf).then(|| crate::common::threads::global().hold(workers + 1)).flatten();
+    let (mut threaded, mut plain);
+    let reader: &mut dyn Read = if held.is_some() {
         let workers = std::num::NonZero::new(workers).unwrap_or(std::num::NonZero::<usize>::MIN);
-        Box::new(noodles_bgzf::io::MultithreadedReader::with_worker_count(workers, file))
-    } else if is_gz {
-        Box::new(noodles_bgzf::io::Reader::new(file))
+        threaded = Some(noodles_bgzf::io::MultithreadedReader::with_worker_count(workers, file));
+        threaded.as_mut().expect("just set")
     } else {
-        Box::new(std::io::BufReader::new(file))
+        threaded = None;
+        plain = unpack(packing, file)?;
+        &mut plain
     };
-    let mut parser = PlTextParser::new(hash_alleles_against_srp, keep);
+    let mut parser = PlTextParser::new(path, hash_alleles_against_srp, keep);
     let mut buf: Vec<u8> = Vec::new();
     let mut first = true;
     loop {
@@ -680,12 +669,16 @@ pub fn parse_pl_vcf(path: &str, hash_alleles_against_srp: bool, keep: Option<&Bl
         if first && buf.starts_with(b"BCF\x02\x02") {
             return parse_pl_bcf(path, hash_alleles_against_srp, keep);
         }
+        // The threaded reader's byte order mark (unpack takes the others').
+        if first && buf.starts_with(b"\xef\xbb\xbf") { buf.drain(..3); }
         first = false;
-        if got == 0 { parser.feed(&buf); break; }
+        if got == 0 { parser.feed(&buf)?; break; }
         let Some(cut) = buf.iter().rposition(|&b| b == b'\n') else { continue };
-        parser.feed(&buf[..=cut]);
+        parser.feed(&buf[..=cut])?;
         buf.drain(..=cut);
     }
+    // A block the threads could not read ends their stream; only this tells it from the file's end.
+    if let Some(r) = &mut threaded { r.finish()?; }
     let PlText { sample_names, body, gq } = parser.finish();
     let Body { markers, gl3, n_variants_seen, n_missing_pl, haploid_samples, blocks } = body;
 
@@ -755,8 +748,8 @@ const STREAM_PIECE: usize = 64 << 20;
 /// The decompressed VCF text → samples and records, in one piece ([`PlTextParser`]).
 #[cfg(test)]
 fn parse_pl_text(bytes: &[u8], hash_alleles_against_srp: bool, keep: Option<&BlockSites>) -> PlText {
-    let mut parser = PlTextParser::new(hash_alleles_against_srp, keep);
-    parser.feed(bytes);
+    let mut parser = PlTextParser::new("test.vcf", hash_alleles_against_srp, keep);
+    parser.feed(bytes).unwrap();
     parser.finish()
 }
 
@@ -764,7 +757,7 @@ fn parse_pl_text(bytes: &[u8], hash_alleles_against_srp: bool, keep: Option<&Blo
 /// lines are parsed in parallel pieces, concatenated in file order (each line is parsed on its
 /// own, so the records are those of the sequential scan whatever the pieces).
 struct PlTextParser<'a> {
-    sample_names: Vec<String>,
+    header: VcfHeader,
     body: Body,
     hash: bool,
     keep: Option<&'a BlockSites<'a>>,
@@ -774,79 +767,46 @@ struct PlTextParser<'a> {
 }
 
 impl<'a> PlTextParser<'a> {
-    fn new(hash: bool, keep: Option<&'a BlockSites<'a>>) -> Self {
-        PlTextParser { sample_names: Vec::new(), body: Body::new(0, 0), hash, keep, format_ids: Vec::new(), gq: false }
+    fn new(path: &str, hash: bool, keep: Option<&'a BlockSites<'a>>) -> Self {
+        PlTextParser { header: VcfHeader::new(path), body: Body::new(0, 0), hash, keep, format_ids: Vec::new(), gq: false }
     }
 
-    fn finish(self) -> PlText { PlText { sample_names: self.sample_names, body: self.body, gq: self.gq } }
+    fn finish(self) -> PlText { PlText { sample_names: self.header.samples, body: self.body, gq: self.gq } }
 
     /// Parse `bytes`, whole lines (the last may lack its `\n` at the file's end).
-    fn feed(&mut self, bytes: &[u8]) {
+    fn feed(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let within = rayon::current_num_threads() > 1;
-        // A later #CHROM line resets the samples: only then parse serially.
+        // A later #CHROM line is the header's to check: only then parse serially.
         let parallel_ok = |rest: &[u8], n: usize| within && n == 1 && !rest.windows(7).any(|w| w == b"\n#CHROM") && !rest.starts_with(b"#CHROM");
-        if !self.sample_names.is_empty() && parallel_ok(bytes, self.sample_names.len()) {
-            self.parallel(bytes);
-            return;
-        }
+        if parallel_ok(bytes, self.header.samples.len()) { return self.parallel(bytes); }
         let mut cursor = 0usize;
         while cursor < bytes.len() {
             // Find newline (no String alloc)
             let line_start = cursor;
             while cursor < bytes.len() && bytes[cursor] != b'\n' { cursor += 1; }
-            let line = &bytes[line_start..cursor];
+            let line = without_cr(&bytes[line_start..cursor]);
             cursor += 1;
-            if let Some(id) = format_line_id(line).filter(|_| self.sample_names.is_empty()) {
-                self.format_ids.push(String::from_utf8_lossy(id).into_owned());
-            }
-            if line.is_empty() || line.starts_with(b"##") { continue; }
-
-            if line.starts_with(b"#CHROM") {
-                // The first header decides, as the auto-route's sniff does.
-                if self.sample_names.is_empty() { self.gq = gq_only_format(self.format_ids.iter().map(String::as_str)); }
-                let mut col = 0usize;
-                let mut start = 0usize;
-                let mut tmp_samples: Vec<String> = Vec::new();
-                for (i, &b) in line.iter().enumerate() {
-                    if b == b'\t' {
-                        if col >= 9 {
-                            tmp_samples.push(std::str::from_utf8(&line[start..i]).unwrap_or("").to_string());
-                        }
-                        col += 1;
-                        start = i + 1;
-                    }
-                }
-                if col >= 9 {
-                    tmp_samples.push(std::str::from_utf8(&line[start..]).unwrap_or("").to_string());
-                }
-                self.sample_names = tmp_samples;
-                let n_samples = self.sample_names.len();
+            if self.header.is_record(line)? {
+                parse_record_line(line, &self.header, self.hash, &mut self.body, self.keep, self.gq);
+            } else if self.body.haploid_samples.is_empty() {
+                if let Some(id) = format_line_id(line) { self.format_ids.push(String::from_utf8_lossy(id).into_owned()); }
+                if self.header.samples.is_empty() { continue; }
+                // The first #CHROM line, which decides the mode as the auto-route's sniff does.
+                self.gq = gq_only_format(self.format_ids.iter().map(String::as_str));
                 let rest = &bytes[cursor.min(bytes.len())..];
                 // Pre-scan: count newlines for capacity reservation.
                 let est_variants = rest.iter().filter(|&&b| b == b'\n').count();
-                let mut fresh = Body::new(n_samples, est_variants);
-                fresh.markers.extend(std::mem::take(&mut self.body.markers));
-                fresh.gl3.extend_from_slice(&self.body.gl3);
-                fresh.n_variants_seen = self.body.n_variants_seen;
-                fresh.n_missing_pl = self.body.n_missing_pl;
-                fresh.blocks = std::mem::take(&mut self.body.blocks);
-                self.body = fresh;
-                if parallel_ok(rest, n_samples) {
-                    self.parallel(rest);
-                    return;
-                }
-                continue;
+                self.body = Body::new(self.header.samples.len(), est_variants);
+                if parallel_ok(rest, self.header.samples.len()) { return self.parallel(rest); }
             }
-            if self.sample_names.is_empty() { continue; } // shouldn't happen but be defensive
-            parse_record_line(line, self.sample_names.len(), self.hash, &mut self.body, self.keep, self.gq);
         }
+        Ok(())
     }
 
     /// Record lines of one sample, parsed in parallel pieces of [`PIECE_BYTES`] and appended in order.
-    fn parallel(&mut self, rest: &[u8]) {
+    fn parallel(&mut self, rest: &[u8]) -> std::io::Result<()> {
         use rayon::prelude::*;
-        let n_samples = self.sample_names.len();
-        let (hash, keep, gq) = (self.hash, self.keep, self.gq);
+        let (header, hash, keep, gq) = (&self.header, self.hash, self.keep, self.gq);
         let mut pieces: Vec<&[u8]> = Vec::new();
         let mut at = 0usize;
         while at < rest.len() {
@@ -855,21 +815,23 @@ impl<'a> PlTextParser<'a> {
             pieces.push(&rest[at..end]);
             at = end;
         }
-        let parts: Vec<Body> = pieces.par_iter().map(|piece| {
-            let mut part = Body::new(n_samples, 0);
-            for line in piece.split(|&b| b == b'\n') {
-                parse_record_line(line, n_samples, hash, &mut part, keep, gq);
+        let parts = pieces.par_iter().map(|piece| {
+            let mut part = Body::new(header.samples.len(), 0);
+            for line in text_lines(piece).filter(|l| !l.is_empty() && !l.starts_with(b"#")) {
+                header.check(line)?;
+                parse_record_line(line, header, hash, &mut part, keep, gq);
             }
-            part
-        }).collect();
+            Ok(part)
+        }).collect::<std::io::Result<Vec<Body>>>()?;
         for part in parts { self.body.append(part); }
+        Ok(())
     }
 }
 
-/// One VCF line after `#CHROM` (header and empty lines are skipped) → a record
-/// appended to `out`.
-fn parse_record_line(line: &[u8], n_samples: usize, hash_alleles_against_srp: bool, out: &mut Body, keep: Option<&BlockSites>, gq: bool) {
-    if line.is_empty() || line.starts_with(b"##") || n_samples == 0 { return; }
+/// One [`VcfHeader::check`]ed record line → a record appended to `out`.
+fn parse_record_line(line: &[u8], header: &VcfHeader, hash_alleles_against_srp: bool, out: &mut Body, keep: Option<&BlockSites>, gq: bool) {
+    let n_samples = header.samples.len();
+    if n_samples == 0 { return; }
     // First 9 tab positions
     let mut tabs = [0usize; 9];
     let mut n_tabs = 0usize;
@@ -880,13 +842,12 @@ fn parse_record_line(line: &[u8], n_samples: usize, hash_alleles_against_srp: bo
             if n_tabs >= 9 { break; }
         }
     }
-    if n_tabs < 9 { return; }
 
     // CHROM/POS/REF/ALT
     let chrom_bytes = &line[..tabs[0]];
     // A record on another contig than the run's matches no panel site: not kept.
     if keep.is_some() && !on_contig(chrom_bytes, keep) { return; }
-    let pos = crate::io::target_io::fast_parse_i64(&line[tabs[0]+1..tabs[1]]);
+    let pos = fast_parse_i64(&line[tabs[0]+1..tabs[1]]);
     if pos < 1 { return; }
     let ref_bytes = &line[tabs[2]+1..tabs[3]];
     let alt_field = &line[tabs[3]+1..tabs[4]];
@@ -895,7 +856,7 @@ fn parse_record_line(line: &[u8], n_samples: usize, hash_alleles_against_srp: bo
         let alts: Vec<&[u8]> = alt_field.split(|&b| b == b',').filter(|a| *a != b"." && !a.is_empty()).collect();
         let info = &line[tabs[6]+1..tabs[7]];
         let end = info.split(|&b| b == b';').find_map(|kv| kv.strip_prefix(b"END="))
-            .map(crate::io::target_io::fast_parse_i64).filter(|&e| e > 0);
+            .map(fast_parse_i64).filter(|&e| e > 0);
         let format_bytes = &line[tabs[7]+1..tabs[8]];
         let (pl_i, gt_i, dp_i) = (find_format_subfield(format_bytes, b"PL"), find_format_subfield(format_bytes, b"GT"),
             find_format_subfield(format_bytes, b"DP"));
@@ -904,11 +865,11 @@ fn parse_record_line(line: &[u8], n_samples: usize, hash_alleles_against_srp: bo
         // Under --input-filter missing a filtered record keeps its sites with flat likelihoods.
         let filtered = crate::io::target_io::likelihoods_filter_missing() && crate::io::target_io::filter_failed(&line[tabs[5]+1..tabs[6]]);
         let fields: Vec<SampleFields> = line[tabs[8]+1..].split(|&b| b == b'\t').take(n_samples)
-            .map(|field| if gq { no_cr(field) } else { field }).map(|field| if filtered { SampleFields::default() } else { SampleFields {
+            .map(|field| if filtered { SampleFields::default() } else { SampleFields {
             pl: pl_i.and_then(|i| extract_subfield(field, i)).filter(|p| *p != b".")
                 .and_then(|p| p.split(|&b| b == b',').map(|x| { let v = fast_parse_i32(x); (v >= 0).then_some(v) }).collect())
                 .or_else(|| gl_i.and_then(|i| extract_subfield(field, i)).and_then(parse_gl_text)),
-            gt: gt_i.and_then(|i| extract_subfield(field, i)).map(parse_gt_text),
+            gt: gt_i.and_then(|i| extract_subfield(field, i)).map(|g| Call::parse(g, alts.len(), header.leading_phase).alleles()),
             dp: dp_i.and_then(|i| extract_subfield(field, i)).map(fast_parse_i32).filter(|&d| d >= 0),
             gq: gq_i.and_then(|i| extract_subfield(field, i)).map(fast_parse_i32).filter(|&q| q >= 0),
             rebuilt: false,
@@ -928,7 +889,8 @@ fn parse_record_line(line: &[u8], n_samples: usize, hash_alleles_against_srp: bo
     // Where PL is absent or missing, GL read as PL.
     let gl_pos = find_format_subfield(format_bytes, b"GL").filter(|_| !filtered);
     // A GT:GQ file: the likelihoods each call stands for (none for a filtered record under --input-filter missing).
-    let gq_pos = find_format_subfield(format_bytes, b"GT").zip(find_format_subfield(format_bytes, b"GQ")).filter(|_| gq && !filtered);
+    let gt_pos = find_format_subfield(format_bytes, b"GT");
+    let gq_pos = gt_pos.zip(find_format_subfield(format_bytes, b"GQ")).filter(|_| gq && !filtered);
 
     // Allocate marker (one String triple per variant — unavoidable)
     let ref_allele = std::str::from_utf8(ref_bytes).unwrap_or("").to_string();
@@ -968,10 +930,13 @@ fn parse_record_line(line: &[u8], n_samples: usize, hash_alleles_against_srp: bo
         let pl_opt = pl_pos.and_then(|p| extract_subfield(field, p)).and_then(parse_pl_field)
             .or_else(|| gl_pos.and_then(|p| extract_subfield(field, p)).and_then(parse_gl_text).as_deref().and_then(pl_list_field));
         let pl_opt = pl_opt.or_else(|| {
-            let gt = gq_pos.and_then(|(i, _)| extract_subfield(no_cr(field), i)).map(parse_gt_text)?;
-            let q = gq_pos.and_then(|(_, i)| extract_subfield(no_cr(field), i)).map(fast_parse_i32).filter(|&q| q >= 0)?;
+            let gt = gq_pos.and_then(|(i, _)| extract_subfield(field, i)).map(|g| Call::parse(g, 1, header.leading_phase).alleles())?;
+            let q = gq_pos.and_then(|(_, i)| extract_subfield(field, i)).map(fast_parse_i32).filter(|&q| q >= 0)?;
             gq_pl(&gt, q, 2).as_deref().and_then(pl_list_field)
         });
+        // As SampleFields::with_gq_pl.
+        let pl_opt = pl_opt.filter(|p| !p.1 || !gt_pos.and_then(|i| extract_subfield(field, i))
+            .is_some_and(|g| Call::parse(g, 1, header.leading_phase).is_het()));
         if here && pl_opt.is_some_and(|p| p.1) { out.haploid_samples[s] = true; }
         let (_, glp, valid) = pl_to_hl_gl3(pl_opt.map(|p| p.0));
         if !valid { out.n_missing_pl += 1; }
@@ -1024,12 +989,12 @@ mod tests {
         assert_eq!(run(4), want);
         // Fed in pieces cut at line ends, as parse_pl_vcf streams a file: the same records.
         let bytes = text.as_bytes();
-        let mut parser = PlTextParser::new(false, None);
+        let mut parser = PlTextParser::new("test.vcf", false, None);
         let mut at = 0usize;
         while at < bytes.len() {
             let mut end = (at + 777_777).min(bytes.len());
             while end < bytes.len() && bytes[end - 1] != b'\n' { end += 1; }
-            parser.feed(&bytes[at..end]);
+            parser.feed(&bytes[at..end]).unwrap();
             at = end;
         }
         let t = parser.finish();
@@ -1121,9 +1086,16 @@ chr22\t500\t.\tA\tG\t50\t.\t.\tGT:PL\t0/1:30,0,30\n";
         assert_eq!(&t.body.gl3[9..12], &FLAT_GL3[..], "./. is flat");
         assert_eq!(&t.body.gl3[12..15], &gl([20, 0, 20])[..], "and a het at T");
         assert_eq!(&t.body.gl3[18..21], &gl([255, 99, 0])[..], "a filtered record's likelihoods are read");
+        // A VCFv4.4 GT may start with its first allele's phase.
+        let v44 = parse_pl_text(format!("{head}{body}").replace("VCFv4.2", "VCFv4.4").replace("\t0/1", "\t/0/1").as_bytes(), false, None);
+        assert_eq!(v44.body.gl3, t.body.gl3);
+        // A line that lacks a sample column is refused, not skipped.
+        let short = format!("{head}{body}").replace("\t0/1:60", "");
+        assert!(PlTextParser::new("test.vcf", false, None).feed(short.as_bytes()).is_err());
         // CRLF lines: the last column's GQ is read; a record's own PL comes first.
-        let crlf = format!("{head}{body}").replacen("GT:GQ\t0/0:30\t0/1:60\n", "GT:GQ:PL\t0/0:80:0,5,9\t0/1:60:.\r\n", 1);
+        let crlf = format!("{head}{body}").replacen("GT:GQ\t0/0:30\t0/1:60\n", "GT:GQ:PL\t0/0:80:0,5,9\t0/1:60:.\n", 1).replace('\n', "\r\n");
         let c = parse_pl_text(crlf.as_bytes(), false, None);
+        assert_eq!(c.sample_names, t.sample_names);
         assert_eq!(&c.body.gl3[0..6], &[gl([0, 5, 9]), gl([60, 0, 60])].concat()[..]);
         // A reference block without DP: the likelihoods its GQ stands for.
         let block = format!("{head}{body}22\t400\t.\tA\t.\t.\tPASS\tEND=450\tGT:GQ\t0/0:20\t0/0:.\n");
@@ -1276,6 +1248,45 @@ chrM\t200\t.\tA\tG,T\t50\t.\t.\tGT:PL\t1:90,0,99\n";
             let ref1 = h1 / s;
             assert!((hl[0] - ref0).abs() < 1e-5, "pl={:?} hl0={} ref={}", pl, hl[0], ref0);
             assert!((hl[1] - ref1).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn damaged_likelihoods_are_flat() {
+        let read = |gt_pl: &str| parse_pl_text(format!("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n\
+22\t100\t.\tA\tG\t.\t.\t.\tGT:PL\t{gt_pl}\n22\t100\t.\tA\tC,G\t.\t.\t.\tGT:PL\t{gt_pl}\n").as_bytes(), false, None).body;
+        // A heterozygote has three likelihoods; two are a haploid call's, or a homozygote's written from one.
+        for (gt_pl, haploid) in [("0/1:90,0", false), ("1:90,0", true), ("1/1:90,0", true)] {
+            let b = read(gt_pl);
+            assert_eq!((b.haploid_samples[0], b.gl3[..3] == FLAT_GL3), (haploid, !haploid), "{gt_pl}");
+        }
+        assert_eq!(read("0/1:+60,0,+60").gl3[..3], read("0/1:60,0,60").gl3[..3]);
+        assert!(!read("0/1:90,0,0").haploid_samples[0]);
+        assert_eq!(read("0/1:90,0,0").gl3[3..], [FLAT_GL3, FLAT_GL3].concat(), "three of six at the second record");
+        for pl in ["4294967296,90,180", "0,9+0,180", "0, 90,180"] { assert_eq!(read(&format!("0/0:{pl}")).gl3[..3], FLAT_GL3, "{pl}"); }
+    }
+
+    #[test]
+    fn a_file_cut_inside_a_block_is_an_error() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.vcf.gz");
+        let mut w = noodles_bgzf::io::Writer::new(Vec::new());
+        writeln!(w, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS").unwrap();
+        for i in 1..60_000 { writeln!(w, "22\t{i}\t.\tA\tG\t.\t.\t.\tGT:PL\t0/1:{},0,{}", i % 97, i % 89).unwrap(); }
+        let whole = w.finish().unwrap();
+        let mut w = noodles_bgzf::io::Writer::new(Vec::new());
+        w.write_all(b"22\t60000\t.\tA\tG\t.\t.\t.\tGT:PL\n").unwrap();
+        let short = w.finish().unwrap();
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let read = |bytes: &[u8]| {
+                std::fs::write(&path, bytes).unwrap();
+                pool.install(|| parse_pl_vcf(path.to_str().unwrap(), false, None).map(|r| r.markers.len()))
+            };
+            assert_eq!(read(&whole).unwrap(), 59_999);
+            assert!(read(&whole[..whole.len() / 2]).is_err(), "{threads} thread(s)");
+            assert!(read(&[&whole[..], &short[..]].concat()).is_err(), "a line without its sample, {threads} thread(s)");
         }
     }
 }

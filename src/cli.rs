@@ -119,9 +119,19 @@ pub struct Args {
     #[arg(long, default_value = "0")]
     pub est_ne: i64,
 
-    /// Phase only (no imputation)
+    /// Phase only (no imputation). The output is the input with its phaseable records phased:
+    /// one ALT, of bases, and no missing allele in any sample, at a panel site (a call
+    /// --input-filter reads as missing counts as missing). Every other line is written as
+    /// read: off-panel, multi-allelic, `*` or symbolic ALT, partial or missing calls (never
+    /// filled in), other contigs, the later copy of a duplicate. Reads VCF text
+    /// (.vcf/.vcf.gz, sorted) and always writes VCF.gz, whatever output format is asked for.
     #[arg(long)]
     pub phase_only: bool,
+
+    /// (--phase-only) FILTER of the records it phases: pass (PASS) or missing ('.', as
+    /// SHAPEIT5 writes them). The records written as read keep their own.
+    #[arg(long, value_enum, default_value_t)]
+    pub phased_filter: selphi::io::phase_only::PhasedFilter,
 
     /// De-novo PANEL phasing: phase an unphased cohort (--input VCF/BCF, SRP, or
     /// BREF3) using the cohort itself as the conditioning set (no --refpanel needed).
@@ -147,7 +157,8 @@ pub struct Args {
     /// re-phasing chain's alone. (By default a phased input is re-phased and each sample's
     /// own phase is kept as ensemble member 0 when it agrees with the chain's; see
     /// --keep-input-phase and --trust-input-phase.) With --phase-only it is what makes a
-    /// phased input be phased at all.
+    /// phased input (or one with no heterozygous call) be phased at all; without it such an
+    /// input is written as given.
     #[arg(long, alias = "force-unphased")]
     pub force_phasing: bool,
 
@@ -487,7 +498,8 @@ pub struct Args {
 
     /// Leave out the target records that match no reference-panel site. By
     /// default they are written to the output at their position with their input
-    /// genotypes (QUAL/FILTER/INFO '.'), neither phased nor imputed.
+    /// genotypes (QUAL/FILTER/INFO '.'), neither phased nor imputed. With --phase-only:
+    /// write only the phaseable records that match a panel site.
     #[arg(long)]
     pub drop_unmatched: bool,
 

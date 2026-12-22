@@ -18,6 +18,8 @@
 //! unless the input calls indels (at least 1% of its records); chromosome X and the
 //! non-recombining contigs are left as they are.
 
+use crate::io::target_io::fast_parse_i64;
+use crate::io::vcf_text::{is_bcf, open_text, Call, VcfHeader};
 use std::collections::{HashMap, HashSet};
 
 use crate::io::target_io::{TargetMarker, GT_MISSING};
@@ -46,11 +48,7 @@ pub struct Callable { by_chrom: HashMap<String, Vec<(i64, i64)>> }
 
 impl Callable {
     pub fn read(path: &str) -> std::io::Result<Self> {
-        let text = if path.ends_with(".gz") {
-            let mut s = String::new();
-            std::io::Read::read_to_string(&mut noodles_bgzf::io::Reader::new(std::fs::File::open(path)?), &mut s)?;
-            s
-        } else { std::fs::read_to_string(path)? };
+        let text = std::io::read_to_string(open_text(path)?)?;
         let mut by_chrom: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
         for (n, line) in text.lines().enumerate() {
             let line = line.trim_end();
@@ -339,6 +337,20 @@ pub(crate) fn record_stop(pos: i64, ref_len: i64, end: Option<i64>, svlen: Optio
     end.or(svlen.map(|l| pos + l.abs())).unwrap_or(pos + ref_len.max(1) - 1).max(pos)
 }
 
+/// INFO/END and the INFO/SVLEN values (one per ALT) of an INFO column.
+pub(crate) fn info_end_svlen(info: &[u8]) -> (Option<i64>, Option<&[u8]>) {
+    let (mut end, mut svlen) = (None, None);
+    if info == b"." { return (None, None); }
+    for kv in info.split(|&b| b == b';') {
+        if let Some(v) = kv.strip_prefix(b"END=") {
+            if v != b"." { let x = fast_parse_i64(v); if x >= 0 { end = Some(x); } }
+        } else if let Some(v) = kv.strip_prefix(b"SVLEN=") {
+            svlen = Some(v);
+        }
+    }
+    (end, svlen)
+}
+
 /// What a record's ALT column makes of it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum SpanKind {
@@ -446,7 +458,7 @@ pub fn scan_ref_spans(path: &str, n_samples: usize, contig: Option<&str>) -> std
                         Some(Some(Value::Integer(v))) => Some(f64::from(*v)), Some(Some(Value::Float(v))) => Some(f64::from(*v)), _ => None });
                     RefCallFields {
                         gt: sample.as_ref().and_then(|x| match x.get("GT") {
-                            Some(Some(Value::Genotype(g))) => Some(g.as_ref().iter().map(|a| a.position().map(|p| p as u32)).collect()),
+                            Some(Some(Value::Genotype(g))) => Some(Call::from_genotype(g, alts.len()).alleles()),
                             _ => None }),
                         gq: num("GQ"), rgq: num("RGQ"), dp: num("DP"),
                         pl: sample.as_ref().and_then(|x| match x.get("PL") {
@@ -462,9 +474,10 @@ pub fn scan_ref_spans(path: &str, n_samples: usize, contig: Option<&str>) -> std
     } else if std::path::Path::new(path).exists() {
         // Lines streamed without a String each (a whole-genome gVCF has 165 million).
         let mut lines = crate::io::target_io::VcfLines::open(path)?;
+        let mut header = VcfHeader::new(path);
         while let Some(raw) = lines.next_line()? {
-            if raw.first() == Some(&b'#') { continue; }
-            let Ok(line) = std::str::from_utf8(raw) else { continue };
+            if !header.is_record(raw)? { continue; }
+            let line = &*String::from_utf8_lossy(raw);
             if let Some(t) = line.find('\t') && !wanted(&line[..t]) {
                 // Another contig: its density, and whether this is an ALT `.` 0/0 call without END.
                 let f: Vec<&str> = line.splitn(11, '\t').collect();
@@ -473,7 +486,7 @@ pub fn scan_ref_spans(path: &str, n_samples: usize, contig: Option<&str>) -> std
                     && !(crate::io::target_io::input_filter_missing() && crate::io::target_io::filter_failed(f[6].as_bytes()))
                     && !f[7].split(';').any(|kv| kv.strip_prefix("END=").and_then(|v| v.parse::<i64>().ok()).is_some_and(|e| e >= pos))
                     && f[8].split(':').position(|k| k == "GT").and_then(|i| f[9].split(':').nth(i))
-                        .is_some_and(|g| { let a: Vec<&str> = g.split(['/', '|']).collect(); !a.is_empty() && a.iter().all(|x| *x == "0") });
+                        .is_some_and(|g| { let c = Call::parse(g.as_bytes(), 0, header.leading_phase); c.first == Some(0) && c.second.is_none_or(|a| a == Some(0)) });
                 lite(f[0], pos, no_alt_ref);
                 continue;
             }
@@ -493,7 +506,7 @@ pub fn scan_ref_spans(path: &str, n_samples: usize, contig: Option<&str>) -> std
                 let get = |k: &str| keys.iter().position(|x| *x == k).and_then(|i| vals.get(i)).copied();
                 let num = |k: &str| get(k).and_then(|v| v.parse::<f64>().ok());
                 RefCallFields {
-                    gt: get("GT").map(|g| g.split(['/', '|']).map(|a| a.parse::<u32>().ok()).collect()),
+                    gt: get("GT").map(|g| Call::parse(g.as_bytes(), alts.len(), header.leading_phase).alleles()),
                     gq: num("GQ"), rgq: num("RGQ"), dp: num("DP"),
                     pl: get("PL").map(|p| p.split(',').filter_map(|x| x.parse::<f64>().ok()).collect()),
                 }
@@ -658,14 +671,6 @@ pub fn log_added(chrom: &str, n: usize, callable: bool, own_calls: bool) {
 #[derive(Default)]
 pub struct HeadScan { pub dp: Option<f64>, pub gq: Option<f64>, pub no_alt: usize, pub symbolic: usize, pub records: usize }
 
-/// A BGZF-wrapped BCF, whatever the file is called (`.bcf.gz` included).
-fn is_bcf(path: &str) -> bool {
-    use std::io::Read;
-    let Ok(f) = std::fs::File::open(path) else { return false };
-    let mut magic = [0u8; 5];
-    noodles_bgzf::io::Reader::new(f).read_exact(&mut magic).is_ok() && &magic == b"BCF\x02\x02"
-}
-
 pub fn scan_head(path: &str, max: usize) -> HeadScan {
     use std::io::BufRead;
     let median = |mut v: Vec<f64>| -> Option<f64> {
@@ -702,10 +707,7 @@ pub fn scan_head(path: &str, max: usize) -> HeadScan {
             }
         }
     } else {
-        let Ok(file) = std::fs::File::open(path) else { return out };
-        let reader: Box<dyn BufRead> = if path.ends_with(".gz") || path.ends_with(".bgz") {
-            Box::new(std::io::BufReader::new(noodles_bgzf::io::Reader::new(file)))
-        } else { Box::new(std::io::BufReader::new(file)) };
+        let Ok(reader) = open_text(path) else { return out };
         for line in reader.lines().map_while(Result::ok).filter(|l| !l.starts_with('#')).take(max) {
             let f: Vec<&str> = line.splitn(11, '\t').collect();
             if f.len() < 5 { continue; }

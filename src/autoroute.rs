@@ -9,6 +9,7 @@
 //! The sniff reads only the VCF/BCF header plus a SAMPLE of the data records
 //! (no full parse), so it is O(sample) not O(file).
 
+use selphi::io::vcf_text::{is_bcf, open_text, text_lines};
 use selphi::selphi_step;
 
 /// What the input sniff resolved to. Each variant maps to the EXISTING code
@@ -229,11 +230,7 @@ fn input_is_reads(input: Option<&str>, bam: Option<&str>, bam_list: Option<&str>
 fn sniff_variant_file(path: &str) -> Sniff {
     // Real binary BCF (by extension or by BGZF-wrapped `BCF\2\2` magic) →
     // noodles decoder; everything else is VCF text.
-    let mut magic = [0u8; 5];
-    let bgzf_bcf = std::fs::File::open(path)
-        .and_then(|f| std::io::Read::read_exact(&mut noodles_bgzf::io::Reader::new(f), &mut magic)).is_ok()
-        && &magic == b"BCF\x02\x02";
-    if path.ends_with(".bcf") || bgzf_bcf {
+    if path.ends_with(".bcf") || is_bcf(path) {
         return sniff_bcf(path).unwrap_or_default();
     }
     let raw = match read_decompressed(path) {
@@ -259,7 +256,7 @@ fn sniff_variant_file(path: &str) -> Sniff {
     sniff_vcf_text(&raw)
 }
 
-/// Read a `.gz` (BGZF) or plain-text file into memory for the VCF-text sniff,
+/// Read a BGZF, gzip or plain-text file into memory for the VCF-text sniff,
 /// up to a byte cap (`sniff_max_bytes`) so a huge `.vcf.gz` can't OOM the
 /// default-ON sniff. A truncated prefix is fine — field presence, density, and
 /// call-rate are ratio-robust, and the cap holds far more than the record sample
@@ -267,14 +264,8 @@ fn sniff_variant_file(path: &str) -> Sniff {
 fn read_decompressed(path: &str) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let cap = sniff_max_bytes();
-    let file = std::fs::File::open(path)?;
     let mut raw = Vec::new();
-    if path.ends_with(".gz") {
-        let bgzf = noodles_bgzf::io::Reader::new(std::io::BufReader::new(file));
-        bgzf.take(cap).read_to_end(&mut raw)?;
-    } else {
-        std::io::BufReader::new(file).take(cap).read_to_end(&mut raw)?;
-    }
+    open_text(path)?.take(cap).read_to_end(&mut raw)?;
     Ok(raw)
 }
 
@@ -312,7 +303,7 @@ fn sniff_vcf_text(raw: &[u8]) -> Sniff {
     let mut dmax = 0u64;
     // The FORMAT ids of the first header, as the lcWGS reader takes them.
     let (mut format_ids, mut in_header): (Vec<&str>, bool) = (Vec::new(), true);
-    for line in raw.split(|&b| b == b'\n') {
+    for line in text_lines(raw) {
         if in_header && let Some(id) = selphi::lcwgs::pl_reader::format_line_id(line).and_then(|id| std::str::from_utf8(id).ok()) {
             format_ids.push(id);
         }
@@ -339,7 +330,7 @@ fn sniff_vcf_text(raw: &[u8]) -> Sniff {
 
     let mut data_idx = 0usize;
     let mut taken = 0usize;
-    for line in raw.split(|&b| b == b'\n') {
+    for line in text_lines(raw) {
         if line.is_empty() || line.starts_with(b"##") || line.starts_with(b"#CHROM") { continue; }
         if line.first() == Some(&b'#') { continue; }
         let this = data_idx;
@@ -604,11 +595,7 @@ fn panel_sites_in_span(refpanel: &str, s: &Sniff) -> Option<u64> {
 fn format_keys_anywhere(path: &str) -> (bool, bool) {
     use std::io::BufRead;
     let (mut gt, mut pl) = (false, false);
-    let mut magic = [0u8; 5];
-    let bcf = path.ends_with(".bcf") || std::fs::File::open(path)
-        .and_then(|f| std::io::Read::read_exact(&mut noodles_bgzf::io::Reader::new(f), &mut magic)).is_ok()
-        && &magic == b"BCF\x02\x02";
-    if bcf {
+    if path.ends_with(".bcf") || is_bcf(path) {
         let Ok(mut reader) = noodles_bcf::io::reader::Builder::default().build_from_path(path) else { return (false, false) };
         let Ok(header) = reader.read_header() else { return (false, false) };
         for rec in reader.record_bufs(&header).flatten() {
@@ -620,10 +607,7 @@ fn format_keys_anywhere(path: &str) -> (bool, bool) {
         }
         return (gt, pl);
     }
-    let Ok(file) = std::fs::File::open(path) else { return (false, false) };
-    let reader: Box<dyn BufRead> = if path.ends_with(".gz") || path.ends_with(".bgz") {
-        Box::new(std::io::BufReader::new(noodles_bgzf::io::Reader::new(file)))
-    } else { Box::new(std::io::BufReader::new(file)) };
+    let Ok(reader) = open_text(path) else { return (false, false) };
     for line in reader.lines().map_while(Result::ok).filter(|l| !l.starts_with('#')) {
         if let Some(fmt) = line.split('\t').nth(8) {
             gt |= fmt.split(':').any(|k| k == "GT");

@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 
 use crate::io::allele_norm::{is_sequence, NormStatus, Normalizer, RefSlice};
 use crate::io::target_io::{fast_parse_i64, filter_failed, format_field_index, is_ref_symbolic, nth_subfield};
-use crate::io::variant_only::{record_stop, span_kind, SpanKind};
+use crate::io::variant_only::{info_end_svlen, record_stop, span_kind, SpanKind};
+use crate::io::vcf_text::without_leading_phase;
 
 /// An allele count as a file writes it (`None` = missing).
 pub(super) type Count = Option<u8>;
@@ -148,18 +149,19 @@ impl Rec {
     #[inline] pub(super) fn alt_allele(&self, k: &Key) -> &[u8] { &self.alleles[k.a.0 as usize..k.a.1 as usize] }
     /// A PASS call of a non-reference allele.
     #[inline] pub(super) fn is_var(&self) -> bool { self.class == Class::Var }
-    /// The length the index gives the record: `END - POS + 1` with an INFO/END (at least POS),
-    /// else its REF length (as tabix reads a VCF line).
-    #[inline] pub(super) fn tbi_rlen(&self) -> i64 {
-        match self.end { Some(e) if e >= self.pos => e - self.pos + 1, _ => self.ref_len.max(1) }
-    }
+    /// The length the index gives the record.
+    #[inline] pub(super) fn tbi_rlen(&self) -> i64 { tbi_len(self.pos, self.ref_len, self.end) }
 }
+
+/// The bases a record at `pos` spans, as htslib reads a VCF line: to its INFO/END, at least its REF.
+#[inline]
+fn tbi_len(pos: i64, ref_len: i64, end: Option<i64>) -> i64 { end.map_or(1, |e| e - pos + 1).max(ref_len).max(1) }
 
 /// The length the index gives a line at `pos` that is copied as read (as [`Rec::tbi_rlen`]).
 pub(super) fn tbi_rlen_of(line: &[u8], pos: i64, line_no: u64) -> std::io::Result<i64> {
     let mut f = line.split(|&b| b == b'\t');
     let (Some(ref_a), Some(info)) = (f.nth(3), f.nth(3)) else { return Err(bad(line_no, "fewer than 8 columns")) };
-    Ok(match info_end_svlen(info).0 { Some(e) if e >= pos => e - pos + 1, _ => (ref_a.len() as i64).max(1) })
+    Ok(tbi_len(pos, ref_a.len() as i64, info_end_svlen(info).0))
 }
 
 /// A signed integer (`-12`), `None` for `.` or anything else.
@@ -186,20 +188,8 @@ pub(super) struct Parser {
     alt_kind: Vec<u8>,
     /// INFO/SVLEN per ALT.
     svlens: Vec<Option<i64>>,
-}
-
-/// INFO/END and the INFO/SVLEN values (one per ALT) of an INFO column.
-pub(super) fn info_end_svlen(info: &[u8]) -> (Option<i64>, Option<&[u8]>) {
-    let (mut end, mut svlen) = (None, None);
-    if info == b"." { return (None, None); }
-    for kv in info.split(|&b| b == b';') {
-        if let Some(v) = kv.strip_prefix(b"END=") {
-            if v != b"." { let x = fast_parse_i64(v); if x >= 0 { end = Some(x); } }
-        } else if let Some(v) = kv.strip_prefix(b"SVLEN=") {
-            svlen = Some(v);
-        }
-    }
-    (end, svlen)
+    /// The calls header's.
+    pub leading_phase: bool,
 }
 
 impl Parser {
@@ -292,6 +282,7 @@ impl Parser {
         match gt_i.and_then(|i| nth_subfield(sample, i)) {
             None | Some(b"") => missing = true,
             Some(gt) => {
+                let gt = if self.leading_phase { without_leading_phase(gt) } else { gt };
                 for a in gt.split(|&b| b == b'/' || b == b'|') {
                     ploidy += 1;
                     if a == b"." || a.is_empty() { missing = true; continue; }

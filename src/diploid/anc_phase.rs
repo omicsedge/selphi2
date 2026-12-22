@@ -546,6 +546,8 @@ impl DensePanel {
             if f.min(1.0 - f) < MARKER_MAF { continue; }
             markers.push(v); rows_kept.push(i); last_bin = b;
         }
+        // No marker site (a few calls): nothing to check, and no bits to take templates from.
+        if rows_kept.is_empty() { return None; }
         let nw = rows.n_words();
         let mut bits = Vec::with_capacity(rows_kept.len() * nw);
         for &i in &rows_kept { bits.extend_from_slice(rows.row(i)); }

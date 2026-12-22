@@ -10,7 +10,7 @@
 //! byte-identical) and marks the record as untouched by Selphi.
 //!
 //! Records are collected after the panel intersection by a second read of the
-//! target restricted to the run's chromosome: through the `.tbi`/`.csi` index
+//! target restricted to the run's chromosome: through its `.tbi`/`.csi` index
 //! when there is one, otherwise by scanning the file. Each record is anchored to
 //! the first panel variant with a larger position, and the writers emit it just
 //! before that variant (records past the last panel variant follow it), so the
@@ -20,11 +20,12 @@
 //! dosage per row, so they carry the biallelic records and skip the others;
 //! the run log says how many.
 
-use crate::io::target_io::{allele_upper, is_ref_symbolic};
+use crate::srp::csi;
+use crate::io::target_io::{allele_upper, filters_failed, input_filter_missing, is_ref_symbolic, VcfLines};
+use crate::io::vcf_text::{is_bcf, panel_name, Call, VcfHeader};
 use std::collections::HashSet;
 use std::io;
 use std::ops::Range;
-use std::path::Path;
 
 /// Allele code of a missing allele (`.`).
 pub const MISSING: u8 = u8::MAX;
@@ -51,6 +52,18 @@ pub struct PassRecord {
 }
 
 impl PassRecord {
+    /// The record with its samples' calls. A `filtered` one (unless --input-filter keep) is written
+    /// as the no-calls the run used, ploidy and phasing kept.
+    fn new(pos: i64, id: String, ref_allele: String, alts: Vec<String>, calls: impl Iterator<Item = Call>, filtered: bool) -> Self {
+        let code = |a: Option<usize>| a.filter(|&a| !filtered && a < usize::from(ABSENT)).map_or(MISSING, |a| a as u8);
+        let (mut gt, mut phased) = (Vec::new(), Vec::new());
+        for c in calls {
+            gt.extend([code(c.first), c.second.map_or(ABSENT, code)]);
+            phased.push(c.phased);
+        }
+        PassRecord { pos, id, ref_allele, alts, gt, phased }
+    }
+
     /// One ALT allele: representable in the dosage formats.
     #[inline]
     pub fn is_biallelic(&self) -> bool { self.alts.len() == 1 }
@@ -92,17 +105,17 @@ impl PassRecord {
     /// The biallelic record of ALT `k` (1-based) of this record, split as
     /// `bcftools norm -m-` splits it: allele `k` becomes 1, REF and every other
     /// ALT 0; missing alleles, haploid calls and phasing are kept.
-    fn split_alt(&self, k: u8) -> PassRecord {
+    fn split_alt(&self, k: usize) -> PassRecord {
         // A call of a gVCF `<NON_REF>` placeholder is unknown, not REF.
         let placeholder = |a: u8| a >= 1 && self.alts.get(a as usize - 1).is_some_and(|x| is_ref_symbolic(x));
         let gt = self.gt.iter().map(|&a| match a {
             MISSING | ABSENT => a,
             _ if placeholder(a) => MISSING,
-            _ => (a == k) as u8,
+            _ => (usize::from(a) == k) as u8,
         }).collect();
         PassRecord {
             pos: self.pos, id: self.id.clone(), ref_allele: self.ref_allele.clone(),
-            alts: vec![self.alts[k as usize - 1].clone()], gt, phased: self.phased.clone(),
+            alts: vec![self.alts[k - 1].clone()], gt, phased: self.phased.clone(),
         }
     }
 }
@@ -226,7 +239,7 @@ fn push_allele(buf: &mut Vec<u8>, a: u8) {
 
 /// Strip a leading `chr` (case-insensitive) for contig comparison.
 fn bare(c: &str) -> &str {
-    if c.len() > 3 && c[..3].eq_ignore_ascii_case("chr") { &c[3..] } else { c }
+    if c.len() > 3 && c.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("chr")) { &c[3..] } else { c }
 }
 
 /// Read the records of `contig` (target spelling) from the target at `path`
@@ -238,10 +251,10 @@ fn bare(c: &str) -> &str {
 /// call is REF or missing are left out: they are an all-sites file's reference calls, which the
 /// run read as such (`variant_only::FillPlan`), not records of its to write back.
 pub fn collect(path: &str, contig: &str, matched: &HashSet<SiteKey>, all_sites: bool) -> io::Result<Vec<PassRecord>> {
-    let want = bare(contig);
-    let region = noodles_core_vcf::Region::new(contig, ..);
+    let want = panel_name(contig);
     let mut out = Vec::new();
-    if path.ends_with(".bcf") || is_binary_bcf(path) {
+    if path.ends_with(".bcf") || is_bcf(path) {
+        let region = noodles_core_vcf::Region::new(contig, ..);
         if let Ok(mut reader) = noodles_bcf::io::indexed_reader::Builder::default().build_from_path(path) {
             let header = reader.read_header()?;
             if let Ok(query) = reader.query(&header, &region) {
@@ -253,21 +266,67 @@ pub fn collect(path: &str, contig: &str, matched: &HashSet<SiteKey>, all_sites: 
         let header = reader.read_header()?;
         for rec in reader.records() { scan(&rec?, &header, want, matched, all_sites, &mut out)?; }
     } else {
-        if let Ok(mut reader) = noodles_vcf::io::indexed_reader::Builder::default().build_from_path(path) {
-            let header = reader.read_header()?;
-            if let Ok(query) = reader.query(&header, &region) {
-                for rec in query { scan(&rec?, &header, want, matched, all_sites, &mut out)?; }
-                return Ok(out);
-            }
+        let start = csi::tbi_start(path, contig).or_else(|| csi::csi_start(path, contig));
+        let indexed = VcfLines::open_contig(path, start, contig);
+        let has_index = indexed.is_some();
+        let (mut lines, mut header) = (VcfLines::open(path)?, VcfHeader::new(path));
+        if let Some(at_contig) = indexed {
+            while header.samples.is_empty() && let Some(line) = lines.next_line()? { header.is_record(line)?; }
+            lines = at_contig;
         }
-        let mut reader = noodles_vcf::io::reader::Builder::default().build_from_path(path)?;
-        let header = reader.read_header()?;
-        for rec in reader.records() { scan(&rec?, &header, want, matched, all_sites, &mut out)?; }
+        while let Some(line) = lines.next_line()? {
+            if !header.is_record(line)? { continue; }
+            let line = String::from_utf8_lossy(line);
+            let chrom = line.split('\t').next().unwrap_or("");
+            // An index is of the contig by its exact name.
+            if if has_index { chrom == contig } else { panel_name(chrom) == want } {
+                scan_line(&line, header.leading_phase, matched, all_sites, &mut out);
+            } else if has_index { break; }
+        }
     }
     Ok(out)
 }
 
-/// Keep `rec` when it is on the wanted contig and not a matched panel site.
+/// [`keep`] on a decoded BCF record, when it is on the wanted contig.
+fn scan(
+    rec: &impl noodles_vcf::variant::Record, header: &noodles_vcf::Header, want: &str,
+    matched: &HashSet<SiteKey>, all_sites: bool, out: &mut Vec<PassRecord>,
+) -> io::Result<()> {
+    use noodles_vcf::variant::record_buf::info::field::Value;
+    if panel_name(rec.reference_sequence_name(header)?) != want { return Ok(()); }
+    let Some(start) = rec.variant_start().transpose()? else { return Ok(()) };
+    let pos = usize::from(start) as i64;
+    let ref_allele = rec.reference_bases().iter().map(|b| b.map(char::from)).collect::<io::Result<String>>()?;
+    let alts = rec.alternate_bases().iter().map(|a| a.map(allele_upper)).collect::<io::Result<Vec<String>>>()?;
+    keep((pos, allele_upper(&ref_allele)), alts, matched, all_sites, out, |key, alts| {
+        let buf = noodles_vcf::variant::RecordBuf::try_from_variant_record(header, rec)?;
+        let end = match buf.info().get("END") { Some(Some(Value::Integer(e))) => Some(i64::from(*e)), _ => None };
+        Ok((pass_record(&buf, key, alts), end))
+    })
+}
+
+/// [`keep`] on a line of VCF text. Only the columns it carries are read: an INFO, QUAL or header
+/// the specification does not allow is no reason to refuse a file whose calls are clear.
+fn scan_line(line: &str, leading_phase: bool, matched: &HashSet<SiteKey>, all_sites: bool, out: &mut Vec<PassRecord>) {
+    let f: Vec<&str> = line.splitn(10, '\t').collect();
+    let [_, pos, id, reference, alt, _, filter, info, format, samples] = f[..] else { return };
+    let Some(pos) = pos.parse::<i64>().ok().filter(|&p| p > 0) else { return };
+    let alts = if alt == "." { Vec::new() } else { alt.split(',').map(allele_upper).collect() };
+    let whole = |(pos, ref_allele): (i64, String), alts: Vec<String>| {
+        let gt_at = format.split(':').position(|k| k == "GT");
+        let calls = samples.split('\t').map(|s| {
+            Call::parse(gt_at.and_then(|k| s.split(':').nth(k)).unwrap_or("").as_bytes(), alts.len(), leading_phase)
+        });
+        let end = info.split(';').find_map(|kv| kv.strip_prefix("END=")?.parse().ok());
+        let id = id.split(';').next().filter(|i| !i.is_empty()).unwrap_or(".").to_string();
+        let filtered = input_filter_missing() && filters_failed(filter.split(';'));
+        Ok((PassRecord::new(pos, id, ref_allele, alts.clone(), calls, filtered), end))
+    };
+    keep((pos, allele_upper(reference)), alts, matched, all_sites, out, whole).expect("text records are read already");
+}
+
+/// Keeps a record of the run's contig when it is not a matched panel site. `whole` makes the
+/// [`PassRecord`] and gives INFO/END; it is called only for a record that is kept.
 ///
 /// The target readers split a multi-allelic record into one marker per ALT, so
 /// each ALT is matched on its own. A record none of whose ALTs matched is carried
@@ -275,72 +334,49 @@ pub fn collect(path: &str, contig: &str, matched: &HashSet<SiteKey>, all_sites: 
 /// ALTs the panel lacks are carried as split biallelic records (the
 /// `bcftools norm -m-` form the matched ALTs took), so no allele of the input is
 /// lost and none is written twice.
-fn scan<R: noodles_vcf::variant::Record>(
-    rec: &R, header: &noodles_vcf::Header, want: &str,
-    matched: &HashSet<SiteKey>, all_sites: bool, out: &mut Vec<PassRecord>,
+fn keep(
+    (pos, ref_allele): (i64, String), alts: Vec<String>, matched: &HashSet<SiteKey>, all_sites: bool,
+    out: &mut Vec<PassRecord>, whole: impl FnOnce((i64, String), Vec<String>) -> io::Result<(PassRecord, Option<i64>)>,
 ) -> io::Result<()> {
-    if bare(rec.reference_sequence_name(header)?) != want { return Ok(()); }
-    let Some(start) = rec.variant_start().transpose()? else { return Ok(()) };
-    let pos = usize::from(start) as i64;
-    let ref_allele: String = rec.reference_bases().iter()
-        .map(|b| b.map(char::from)).collect::<io::Result<String>>()?;
-    let ref_allele = allele_upper(&ref_allele);
-    let alt_bases = rec.alternate_bases();
-    let n_alts = alt_bases.len();
-    let alts: Vec<String> = alt_bases.iter().map(|a| a.map(allele_upper)).collect::<io::Result<_>>()?;
-    let first_alt = alts.first().cloned().unwrap_or_else(|| ".".to_string());
-    let mut key = (pos, ref_allele, first_alt);
-    let first_matched = matched.contains(&key);
-    if n_alts <= 1 {
+    let is_matched = |a: &str| matched.contains(&(pos, ref_allele.clone(), a.to_string()));
+    if alts.len() <= 1 {
         // A gVCF reference block is no record of the input's to write back.
-        if first_matched || alts.first().is_some_and(|a| is_ref_symbolic(a)) { return Ok(()); }
-        let buf = noodles_vcf::variant::RecordBuf::try_from_variant_record(header, rec)?;
-        let r = pass_record(&buf, pos);
+        if is_matched(alts.first().map_or(".", String::as_str)) || alts.first().is_some_and(|a| is_ref_symbolic(a)) { return Ok(()); }
+        let (r, end) = whole((pos, ref_allele), alts)?;
         // Nor is an ALT `.` block (`bcftools call --gvcf` writes its blocks so, with an END).
-        use noodles_vcf::variant::record_buf::info::field::Value;
-        let block = r.alts.is_empty()
-            && matches!(buf.info().get("END"), Some(Some(Value::Integer(e))) if i64::from(*e) >= pos);
+        let block = r.alts.is_empty() && end.is_some_and(|e| e >= pos);
         if !block && !(all_sites && r.alts.is_empty() && r.max_allele() == 0) { out.push(r); }
         return Ok(());
     }
     // Multi-allelic: which ALTs (1-based allele indexes) did the panel match? A gVCF's
     // `<NON_REF>` placeholder is never one to carry.
-    let mut unmatched: Vec<u8> = Vec::new();
-    if !first_matched && !is_ref_symbolic(&alts[0]) { unmatched.push(1); }
-    for (k, a) in alts.iter().enumerate().skip(1) {
-        key.2 = a.clone();
-        if !matched.contains(&key) && !is_ref_symbolic(a) { unmatched.push((k + 1).min(ABSENT as usize - 1) as u8); }
-    }
-    if unmatched.len() == n_alts {
-        let buf = noodles_vcf::variant::RecordBuf::try_from_variant_record(header, rec)?;
-        out.push(pass_record(&buf, pos));
-    } else if !unmatched.is_empty() {
-        let buf = noodles_vcf::variant::RecordBuf::try_from_variant_record(header, rec)?;
-        let whole = pass_record(&buf, pos);
-        if whole.alts.len() == n_alts { // no `.` ALT shifting the allele indexes
-            for k in unmatched { out.push(whole.split_alt(k)); }
-        }
-    }
+    let unmatched: Vec<usize> = (1..=alts.len()).filter(|&k| !is_matched(&alts[k - 1]) && !is_ref_symbolic(&alts[k - 1])).collect();
+    if unmatched.is_empty() { return Ok(()); }
+    let n_alts = alts.len();
+    let (r, _) = whole((pos, ref_allele), alts)?;
+    if unmatched.len() == n_alts { out.push(r); } else { out.extend(unmatched.into_iter().map(|k| r.split_alt(k))); }
     Ok(())
 }
 
 /// The `##contig` header line of each contig the target at `path` declares, keyed
 /// by its name without `chr`, as `##contig=<ID=name[,length=n]>`.
 pub fn target_contig_lines(path: &str) -> io::Result<std::collections::HashMap<String, String>> {
-    let header = if path.ends_with(".bcf") || is_binary_bcf(path) {
-        let mut reader = noodles_bcf::io::reader::Builder::default().build_from_path(path)?;
-        reader.read_header()?
-    } else {
-        let mut reader = noodles_vcf::io::reader::Builder::default().build_from_path(path)?;
-        reader.read_header()?
+    let line = |name: &str, length: Option<u64>| {
+        let length = length.map(|n| format!(",length={n}")).unwrap_or_default();
+        (bare(name).to_string(), format!("##contig=<ID={name}{length}>"))
     };
-    Ok(header.contigs().iter().map(|(name, map)| {
-        let line = match map.length() {
-            Some(n) => format!("##contig=<ID={name},length={n}>"),
-            None => format!("##contig=<ID={name}>"),
-        };
-        (bare(name).to_string(), line)
-    }).collect())
+    if path.ends_with(".bcf") || is_bcf(path) {
+        let header = noodles_bcf::io::reader::Builder::default().build_from_path(path)?.read_header()?;
+        return Ok(header.contigs().iter().map(|(name, map)| line(name, map.length().map(|n| n as u64))).collect());
+    }
+    let mut out = std::collections::HashMap::new();
+    let mut lines = VcfLines::open(path)?;
+    while let Some(l) = lines.next_line()?.filter(|l| l.starts_with(b"##")) {
+        if let Some((name, length)) = crate::io::contig_length::contig_id_and_length(&String::from_utf8_lossy(l)) {
+            out.extend([line(name, length)]);
+        }
+    }
+    Ok(out)
 }
 
 /// Every record of `contig` in the target at `path`, as given (a whole target
@@ -351,50 +387,17 @@ pub fn whole_contig(path: &str, contig: &str, out_contig: &str) -> io::Result<Pa
     Ok(Passthrough::new(out_contig, recs, |_| 0, 0))
 }
 
-/// A BGZF file whose decompressed content starts with the BCF magic (a BCF
-/// named `.vcf.gz`, which the target readers also accept).
-fn is_binary_bcf(path: &str) -> bool {
-    use std::io::Read;
-    let Ok(f) = std::fs::File::open(Path::new(path)) else { return false };
-    let mut r = noodles_bgzf::io::Reader::new(f);
-    let mut magic = [0u8; 5];
-    r.read_exact(&mut magic).is_ok() && &magic == b"BCF\x02\x02"
-}
-
-fn pass_record(rec: &noodles_vcf::variant::RecordBuf, pos: i64) -> PassRecord {
-    use noodles_vcf::variant::record::samples::series::value::genotype::Phasing;
+fn pass_record(rec: &noodles_vcf::variant::RecordBuf, (pos, ref_allele): (i64, String), alts: Vec<String>) -> PassRecord {
     use noodles_vcf::variant::record_buf::samples::sample::Value;
-
-    let ref_allele = allele_upper(rec.reference_bases());
-    let alts: Vec<String> = rec.alternate_bases().as_ref().iter()
-        .filter(|a| a.as_str() != "." && !a.is_empty()).map(|a| allele_upper(a)).collect();
     let id = rec.ids().as_ref().iter().next().cloned().unwrap_or_else(|| ".".to_string());
-    let samples = rec.samples();
-    let n = samples.values().count();
-    let mut gt = Vec::with_capacity(2 * n);
-    let mut phased = Vec::with_capacity(n);
-    let code = |p: Option<usize>| -> u8 { p.map(|p| p.min(ABSENT as usize - 1) as u8).unwrap_or(MISSING) };
-    for sample in samples.values() {
-        match sample.get("GT").flatten() {
-            Some(Value::Genotype(g)) => {
-                let al = g.as_ref();
-                gt.push(al.first().map(|a| code(a.position())).unwrap_or(MISSING));
-                match al.get(1) {
-                    None => { gt.push(ABSENT); phased.push(false); }
-                    Some(a) => { gt.push(code(a.position())); phased.push(a.phasing() == Phasing::Phased); }
-                }
-            }
-            // No GT value at all (`.`): missing, ploidy unknown — written back as `.`.
-            _ => { gt.push(MISSING); gt.push(ABSENT); phased.push(false); }
-        }
-    }
-    // A filtered record (unless --input-filter keep) is written as the no-calls the run used,
-    // ploidy and phasing kept.
-    if crate::io::target_io::input_filter_missing()
-        && crate::io::target_io::filters_failed(rec.filters().as_ref().iter().map(String::as_str)) {
-        for a in gt.iter_mut() { if *a != ABSENT { *a = MISSING; } }
-    }
-    PassRecord { pos, id, ref_allele, alts, gt, phased }
+    let n_alts = alts.len();
+    let calls = rec.samples().values().map(|sample| match sample.get("GT").flatten() {
+        Some(Value::Genotype(g)) => Call::from_genotype(g, n_alts),
+        // No GT value at all (`.`): missing, ploidy unknown — written back as `.`.
+        _ => Call::parse(b"", 0, false),
+    }).collect::<Vec<_>>();
+    let filtered = input_filter_missing() && filters_failed(rec.filters().as_ref().iter().map(String::as_str));
+    PassRecord::new(pos, id, ref_allele, alts, calls.into_iter(), filtered)
 }
 
 /// The passthrough records of one chromosome of a run: the target records of
@@ -511,5 +514,69 @@ mod tests {
         let mut buf = Vec::new();
         p.append_vcf(0, 0..4, &mut buf);
         assert_eq!(String::from_utf8(buf).unwrap(), "22\t5\t.\tA\tT\t.\t.\t.\tGT\t0|1\t0/1\t./1\t1\n");
+    }
+
+    #[test]
+    fn a_contig_is_found_with_any_index_or_none() {
+        use noodles_csi::binning_index::{index::{header::Builder, reference_sequence::bin::Chunk}, Indexer};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.vcf.gz");
+        let p = path.to_str().unwrap();
+        // Two contigs; the wanted one is the second.
+        let mut w = noodles_bgzf::io::Writer::new(std::fs::File::create(&path).unwrap());
+        w.write_all(b"##fileformat=VCFv4.4\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n21\t5\t.\tA\tC\t.\t.\t.\tGT\t0/1\n").unwrap();
+        w.flush().unwrap();
+        let (start, line) = (u64::from(w.virtual_position()), b"22\t7\t.\tG\tT\t.\t.\tbad;;=\tGT\t/0/1\n");
+        w.write_all(line).unwrap();
+        w.finish().unwrap();
+        let read = || collect(p, "22", &HashSet::new(), false).unwrap().iter().map(|r| (r.pos, r.gt.clone())).collect::<Vec<_>>();
+        let want = vec![(7, vec![0, 1])];
+        assert_eq!(read(), want, "no index");
+        assert_eq!((csi::tbi_start(p, "22"), csi::csi_start(p, "22")), (None, None));
+        crate::srp::csi::build_tbi_index(&path).unwrap();
+        assert_eq!(csi::tbi_start(p, "22").map(u64::from), Some(start));
+        assert_eq!(read(), want, ".tbi");
+        // Chr22 is another contig, as for the panel match.
+        let two = dir.path().join("two.vcf.gz");
+        let mut w = noodles_bgzf::io::Writer::new(std::fs::File::create(&two).unwrap());
+        write!(w, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n22\t7\t.\tG\tT\t.\t.\t.\tGT\t0/1\nChr22\t9\t.\tG\tT\t.\t.\t.\tGT\t0/1\n").unwrap();
+        w.finish().unwrap();
+        let n = || collect(two.to_str().unwrap(), "22", &HashSet::new(), false).unwrap().len();
+        assert_eq!(n(), 1, "without an index either");
+        crate::srp::csi::build_tbi_index(&two).unwrap();
+        assert_eq!(n(), 1);
+        std::fs::write(format!("{p}.tbi"), b"not an index").unwrap();
+        assert_eq!(read(), want, "an unreadable index is none");
+        std::fs::remove_file(format!("{p}.tbi")).unwrap();
+        let names = ["21", "22"].into_iter().map(|n| n.as_bytes().to_vec().into()).collect();
+        let mut ix = Indexer::<noodles_csi::binning_index::index::reference_sequence::index::BinnedIndex>::default()
+            .set_header(Builder::vcf().set_reference_sequence_names(names).build());
+        let at = |v: u64| v.try_into().unwrap();
+        for (id, pos, a, b) in [(0usize, 5usize, 0u64, start), (1, 7, start, start + 40)] {
+            let pos = noodles_core::Position::new(pos).unwrap();
+            ix.add_record(Some((id, pos, pos, true)), Chunk::new(at(a), at(b))).unwrap();
+        }
+        noodles_csi::fs::write(format!("{p}.csi"), &ix.build(2)).unwrap();
+        assert_eq!(csi::csi_start(p, "22").map(u64::from), Some(start));
+        assert_eq!(read(), want, ".csi");
+        // The index of a longer file: past the end, or another contig's record.
+        let stale = |at: u64| VcfLines::open_contig(p, Some(at.into()), "22").is_none();
+        assert!(stale(1 << 40) && stale(0) && stale(start + 60_000) && !stale(start));
+        // An offset past its block, at the second of the next block's records: the first would be lost.
+        let q = dir.path().join("q.vcf.gz");
+        let mut w = noodles_bgzf::io::Writer::new(std::fs::File::create(&q).unwrap());
+        w.write_all(b"##a\n").unwrap();
+        w.flush().unwrap();
+        w.write_all(&line.repeat(2)).unwrap();
+        w.flush().unwrap();
+        w.write_all(line).unwrap();
+        w.finish().unwrap();
+        for lines in [1, 2] {
+            let past = 4 + lines * line.len() as u64;
+            assert!(VcfLines::open_contig(q.to_str().unwrap(), Some(past.into()), "22").is_none(), "{lines}");
+        }
+        assert_eq!((bare("ch\u{fffd}1"), bare("Chr1")), ("ch\u{fffd}1", "1"));
+        assert!(VcfLines::open_contig(p, Some((start + 1).into()), "2").is_none(), "inside a line: 22 is not 2");
     }
 }

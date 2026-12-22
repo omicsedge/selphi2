@@ -4,6 +4,8 @@
 //! Used by bcf_reader for parallel chunk reading without full file scan.
 //! Scans ALL reference sequences and selects the one with actual data.
 
+use crate::io::target_io::fast_parse_i64;
+use crate::io::variant_only::info_end_svlen;
 use std::io::{self, Read, Write as _};
 use std::path::Path;
 
@@ -330,12 +332,15 @@ pub fn parse_tbi_data(data: &[u8]) -> io::Result<TbiIndex> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a TBI index"));
     }
     let mut off = 4;
-    let n_ref = i32::from_le_bytes(data[off..off+4].try_into().unwrap()) as usize; off += 4;
+    let count = |at: usize| usize::try_from(i32::from_le_bytes(data[at..at + 4].try_into().unwrap()))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "TBI: a negative count"));
+    let n_ref = count(off)?; off += 4;
     off += 4 * 6; // format, col_seq, col_beg, col_end, meta, skip — skip
-    let l_nm = i32::from_le_bytes(data[off..off+4].try_into().unwrap()) as usize; off += 4;
+    let l_nm = count(off)?; off += 4;
     if off + l_nm > data.len() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "TBI: contig-names past EOF"));
     }
+    if n_ref > l_nm { return Err(io::Error::new(io::ErrorKind::InvalidData, "TBI: more contigs than names")); }
     // Parse null-terminated contig names
     let mut contig_names = Vec::with_capacity(n_ref);
     let nm_end = off + l_nm;
@@ -352,19 +357,18 @@ pub fn parse_tbi_data(data: &[u8]) -> io::Result<TbiIndex> {
     let mut linear: Vec<Vec<u64>> = Vec::with_capacity(n_ref.min(1 << 16)); // cap eager reservation vs untrusted n_ref
     for _ in 0..n_ref {
         if off + 4 > data.len() { linear.push(Vec::new()); continue; }
-        let n_bin = i32::from_le_bytes(data[off..off+4].try_into().unwrap()) as usize; off += 4;
+        let n_bin = count(off)?; off += 4;
         // Skip bins (bin_id u32 + n_chunk i32 + n_chunk × (u64 beg, u64 end))
         for _ in 0..n_bin {
             if off + 8 > data.len() { break; }
             off += 4; // bin_id
-            let n_chunk = i32::from_le_bytes(data[off..off+4].try_into().unwrap()); off += 4;
-            if n_chunk < 0 { break; } // malformed: `negative as usize * 16` would wrap
-            off += n_chunk as usize * 16;
+            let n_chunk = count(off)?; off += 4;
+            off += n_chunk * 16;
             if off > data.len() { break; }
         }
         // Linear index
         if off + 4 > data.len() { linear.push(Vec::new()); continue; }
-        let n_intv = i32::from_le_bytes(data[off..off+4].try_into().unwrap()) as usize; off += 4;
+        let n_intv = count(off)?; off += 4;
         let mut intvs = Vec::with_capacity(n_intv.min(1 << 16)); // cap eager reservation vs untrusted n_intv
         for _ in 0..n_intv {
             if off + 8 > data.len() { break; }
@@ -402,6 +406,22 @@ pub fn tbi_contig_start(index: &TbiIndex, name: &str) -> Option<VirtualPosition>
     index.linear.get(i)?.iter().find(|&&v| v != 0).map(|&v| VirtualPosition::from(v))
 }
 
+/// Where the records of contig `name` start in the BGZF VCF at `path`, by its `.tbi` (`None`: no
+/// readable index, or the contig is not in it).
+pub fn tbi_start(path: &str, name: &str) -> Option<VirtualPosition> {
+    tbi_contig_start(&parse_tbi(Path::new(&format!("{path}.tbi"))).ok()?, name)
+}
+
+/// [`tbi_start`] by the VCF's `.csi`.
+pub fn csi_start(path: &str, name: &str) -> Option<VirtualPosition> {
+    use noodles_csi::BinningIndex as _;
+    let csi = noodles_csi::fs::read(format!("{path}.csi")).ok()?;
+    // noodles-csi panics on a query outside these (`bcftools index -m 3` has depth 10).
+    if csi.min_shift() == 0 || csi.depth() > 9 { return None; }
+    let id = csi.header()?.reference_sequence_names().get_index_of(name.as_bytes())?;
+    csi.query(id, (..).into()).ok()?.iter().map(|c| VirtualPosition::from(u64::from(c.start()))).min()
+}
+
 // ---------------------------------------------------------------------------
 // CSI index writer: build index by scanning a BCF file
 // ---------------------------------------------------------------------------
@@ -409,6 +429,7 @@ pub fn tbi_contig_start(index: &TbiIndex, name: &str) -> Option<VirtualPosition>
 const DEFAULT_MIN_SHIFT: i32 = 14;
 const CSI_DEPTH: i32 = 6;  // CSI index depth (bcftools default for CSI)
 const TBI_DEPTH: i32 = 5;  // TBI index depth (standard tabix)
+const TBI_MAX_POS: i64 = 1 << (DEFAULT_MIN_SHIFT + 3 * TBI_DEPTH); // the last position a TBI indexes
 
 /// Compute the bin_id for a genomic interval [beg, end).
 /// Finds the smallest bin that fully contains the interval.
@@ -784,6 +805,7 @@ pub fn build_tbi_index_data(vcf_gz_path: &Path) -> io::Result<Vec<u8>> {
         // Read one line from bgzf using its own internal block buffer. No
         // user-level pre-read, so `virtual_position()` stays precise.
         line_buf.clear();
+        let mut ended = false; // by a newline: an empty line is not the end of the file
         loop {
             let buf = match bgzf.fill_buf() {
                 Ok(b) => b,
@@ -796,6 +818,7 @@ pub fn build_tbi_index_data(vcf_gz_path: &Path) -> io::Result<Vec<u8>> {
             if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
                 line_buf.extend_from_slice(&buf[..nl]);
                 bgzf.consume(nl + 1);
+                ended = true;
                 break;
             } else {
                 let len = buf.len();
@@ -804,7 +827,7 @@ pub fn build_tbi_index_data(vcf_gz_path: &Path) -> io::Result<Vec<u8>> {
             }
         }
 
-        if line_buf.is_empty() { break; } // EOF
+        if line_buf.is_empty() && !ended { break; } // EOF
 
         // Skip header lines
         if line_buf.starts_with(b"#") {
@@ -822,23 +845,34 @@ pub fn build_tbi_index_data(vcf_gz_path: &Path) -> io::Result<Vec<u8>> {
         }
 
         // Data line: parse CHROM and POS
-        // Parse CHROM(0), POS(1), ID(2), REF(3) — need tabs 0..3
-        let mut tabs = [0usize; 4];
+        // Parse CHROM(0), POS(1), ID(2), REF(3) — need tabs 0..3; INFO(7) for END and SVLEN
+        let mut tabs = [0usize; 8];
         let mut nt = 0;
         for (i, &b) in line_buf.iter().enumerate() {
             if b == b'\t' {
-                if nt < 4 { tabs[nt] = i; }
+                if nt < 8 { tabs[nt] = i; }
                 nt += 1;
-                if nt >= 4 { break; }
+                if nt >= 8 { break; }
             }
         }
         if nt < 4 { continue; }
 
         let chrom = std::str::from_utf8(&line_buf[..tabs[0]]).unwrap_or("");
         let pos_str = std::str::from_utf8(&line_buf[tabs[0]+1..tabs[1]]).unwrap_or("0");
-        let pos: i64 = pos_str.parse().unwrap_or(0) - 1; // VCF 1-based → 0-based
-        if pos < 0 { continue; }
-        let rlen = (tabs[3] - tabs[2] - 1).max(1) as i64; // REF allele length
+        let Ok(pos) = pos_str.parse::<i64>() else { continue };
+        let pos = (pos - 1).max(0); // VCF 1-based → 0-based; POS 0 is a telomere, indexed at the first base
+        // The bases the record spans: the furthest of INFO/END (a gVCF block, a
+        // symbolic deletion), SVLEN (VCFv4.4 on, which drops END) and its REF; never past what the index can hold.
+        let info = match nt {
+            0..=6 => &b""[..],
+            7 => line_buf[tabs[6] + 1..].trim_ascii_end(),
+            _ => &line_buf[tabs[6] + 1..tabs[7]],
+        };
+        let (end, svlen) = info_end_svlen(info);
+        let svlen = svlen.and_then(|v| v.split(|&b| b == b',').map(|l| fast_parse_i64(l.strip_prefix(b"-").unwrap_or(l))).max());
+        let ref_len = (tabs[3] - tabs[2] - 1) as i64;
+        let stop = [end, svlen.map(|l| pos + 1 + l), Some(pos + ref_len)].into_iter().flatten().max().unwrap_or(pos + 1);
+        let rlen = (stop.min(TBI_MAX_POS) - pos).max(1);
 
         let ref_id = if let Some(&id) = contig_map.get(chrom) {
             id
@@ -1363,6 +1397,47 @@ mod tests {
         exp.extend_from_slice(&(nb.len() as i32).to_le_bytes());
         exp.extend_from_slice(nb);
         assert_eq!(got, exp);
+    }
+
+    #[test]
+    fn a_record_is_indexed_over_its_whole_span() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let vcf = dir.path().join("end.vcf.gz");
+        let linear = |info: &str| {
+            let mut w = noodles_bgzf::io::Writer::new(std::fs::File::create(&vcf).unwrap());
+            write!(w, "##fileformat=VCFv4.4\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+22\t100\t.\tA\t<DEL>\t.\t.\t{info}\n22\t35000\t.\tA\tG\t.\t.\t.\n\n22\t50000\t.\tA\tG\t.\t.\t.\n").unwrap();
+            w.try_finish().unwrap();
+            parse_tbi_data(&build_tbi_index_data(&vcf).unwrap()).unwrap().linear.remove(0)
+        };
+        // Windows 0-2 (to 49,151) start at the deletion, which reaches 40,000 (by REF length alone
+        // window 2 would start at the SNV at 35,000); window 3 at the SNV at 50,000.
+        for info in ["SVTYPE=DEL;END=40000", "SVLEN=39900", "SVLEN=.,-39900", "END=120;SVLEN=-20,39900"] {
+            let lin = linear(info);
+            assert_eq!(lin.len(), 4);
+            assert!(lin[0] == lin[1] && lin[1] == lin[2] && lin[2] < lin[3], "{info} {lin:?}");
+        }
+        assert!(linear("BLOCKEND=40000;XEND=7")[2] > linear("END=40000")[2]);
+        // The span is at least the REF: SVLEN is a difference of lengths before VCFv4.4, and
+        // bcftools norm -m+ can leave an END short of a merged record's REF.
+        let ends_at = |info: &str| {
+            let mut w = noodles_bgzf::io::Writer::new(std::fs::File::create(&vcf).unwrap());
+            write!(w, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n22\t16383\t.\tACG\tAT\t.\t.\t{info}\n").unwrap();
+            w.try_finish().unwrap();
+            parse_tbi_data(&build_tbi_index_data(&vcf).unwrap()).unwrap().linear[0].len()
+        };
+        for info in [".", "SVLEN=-1", "END=16383"] { assert_eq!(ends_at(info), 2, "{info}"); }
+        let mut w = noodles_bgzf::io::Writer::new(std::fs::File::create(&vcf).unwrap());
+        w.write_all(b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n22\t0\t.\tN\t<X>\t.\t.\t.\n").unwrap();
+        w.try_finish().unwrap();
+        assert!(tbi_contig_start(&parse_tbi_data(&build_tbi_index_data(&vcf).unwrap()).unwrap(), "22").is_some(), "a telomere, POS 0");
+        // A negative count (here of intervals, the last field before the one offset) is damage.
+        let mut tbi = build_tbi_index_data(&vcf).unwrap();
+        let at = (0..tbi.len() - 11).rev().find(|&i| tbi[i..i + 4] == [1, 0, 0, 0]).unwrap();
+        tbi[at..at + 4].fill(0xff);
+        assert!(parse_tbi_data(&tbi).is_err());
+        assert_eq!(linear("END=9000000000000000").len(), 1 << 15, "an END past the index is cut at its last window");
     }
 
     #[test]
