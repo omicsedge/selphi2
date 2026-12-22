@@ -280,21 +280,21 @@ fn text_lines(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// Core fields of one VCF data line, borrowed from the line buffer. `gt_region`
 /// is the raw bytes of fields 9+ (per-sample columns), to be handed to
 /// [`parse_gt_raw`].
-struct VcfFields<'a> {
-    chrom: &'a str,
-    pos: i64,
+pub(crate) struct VcfFields<'a> {
+    pub(crate) chrom: &'a str,
+    pub(crate) pos: i64,
     id: &'a str,
-    ref_allele: &'a str,
+    pub(crate) ref_allele: &'a str,
     /// The first ALT allele.
-    alt_allele: &'a str,
+    pub(crate) alt_allele: &'a str,
     /// The whole ALT column (`A` or `A,C,...`).
-    alts: &'a str,
+    pub(crate) alts: &'a str,
     /// True if the ALT field carried a comma (more than one ALT allele).
-    multiallelic: bool,
-    gt_region: &'a [u8],
+    pub(crate) multiallelic: bool,
+    pub(crate) gt_region: &'a [u8],
     /// Position of GT among the record's FORMAT subfields (`None`: no GT). The VCF
     /// specification puts it first; a file that does not is read by the key.
-    gt_index: Option<usize>,
+    pub(crate) gt_index: Option<usize>,
     /// The caller filtered the record: FILTER is set and is not PASS ([`input_filter_missing`]).
     failed: bool,
 }
@@ -349,7 +349,7 @@ fn gt_position(format: &[u8]) -> Option<usize> {
 /// Split a VCF data line into [`VcfFields`]. Returns `None` for lines that all
 /// three readers skip identically: fewer than 9 tabs, `POS < 1` (malformed),
 /// or a missing/`.` ALT. The first ALT allele (before any comma) is kept.
-fn split_vcf_fields(line: &[u8]) -> Option<VcfFields<'_>> {
+pub(crate) fn split_vcf_fields(line: &[u8]) -> Option<VcfFields<'_>> {
     let mut tabs = [0usize; 9];
     let mut n_tabs = 0;
     for (i, &b) in line.iter().enumerate() {
@@ -578,7 +578,7 @@ fn push_target_record(
 /// alleles: one, or one per real ALT of a multi-allelic record. The `--refine`
 /// confidence readers repeat a record's row this many times so that they stay
 /// parallel to the markers.
-fn n_target_markers<'a>(mut alts: impl ExactSizeIterator<Item = &'a str>) -> usize {
+pub(crate) fn n_target_markers<'a>(mut alts: impl ExactSizeIterator<Item = &'a str>) -> usize {
     if alts.len() <= 1 { return alts.next().is_none_or(|a| !is_ref_symbolic(a)) as usize; }
     alts.filter(|a| !a.is_empty() && *a != "." && !is_ref_symbolic(a)).count()
 }
@@ -912,21 +912,18 @@ pub fn read_target_vcf(
 
 // ---------------------------------------------------------------------------
 // Shared GT-only VCF.gz writer building blocks (header + per-record GT row),
-// used by both write_phased_vcf (chip sites vs a reference SRP) and
-// write_panel_vcf (de-novo panel phasing). The record loops differ in indexing
-// and the ID field, so only the header and the phased-GT row are shared.
+// used by write_panel_vcf and the streaming panel writer (de-novo panel phasing).
 // ---------------------------------------------------------------------------
 
 /// Write the GT-only VCF header: fileformat, source (with `source_suffix`
 /// appended after the SelfDecode tag), the `--header-line` lines, FILTER=PASS,
-/// AF/AN/AC INFO, GT FORMAT (and PQ FORMAT when `pq`), an optional contig line,
+/// AF/AN/AC INFO, GT FORMAT, an optional contig line,
 /// and the `#CHROM ... FORMAT <samples...>` column row.
 fn write_gt_vcf_header<W: std::io::Write>(
     w: &mut W,
     source_suffix: &str,
     contig: Option<&str>,
     sample_names: &[String],
-    pq: bool,
     extra_header: &[String],
 ) -> std::io::Result<()> {
     writeln!(w, "##fileformat=VCFv4.2")?;
@@ -937,34 +934,11 @@ fn write_gt_vcf_header<W: std::io::Write>(
     writeln!(w, "##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Allele Number\">")?;
     writeln!(w, "##INFO=<ID=AC,Number=1,Type=Integer,Description=\"Estimated Allele Count\">")?;
     writeln!(w, "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">")?;
-    if pq {
-        writeln!(w, "##FORMAT=<ID=PQ,Number=1,Type=Integer,Description=\"Phasing quality: phred-scaled \
-posterior probability that the phase of this heterozygote relative to the previous heterozygote of the sample \
-phased by the diploid segment HMM is wrong (capped at {})\">", crate::diploid::sampling::PQ_MAX)?;
-    }
     if let Some(c) = contig { writeln!(w, "{}", c)?; }
     write!(w, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT")?;
     for name in sample_names { write!(w, "\t{}", name)?; }
     writeln!(w)?;
     Ok(())
-}
-
-/// [`build_phased_gt_row`] with the PQ FORMAT field: `a|b:q` where the sample
-/// has a phase quality, `a|b` (trailing field dropped) where it has none.
-fn build_phased_gt_pq_row(line_buf: &mut String, row: &[u8], pq: &[u8], n_samples: usize) -> u32 {
-    use std::fmt::Write as _;
-    line_buf.clear();
-    let mut ac = 0u32;
-    for s in 0..n_samples {
-        let (a0, a1) = (row[s * 2], row[s * 2 + 1]);
-        ac += a0 as u32 + a1 as u32;
-        if s > 0 { line_buf.push('\t'); }
-        line_buf.push((b'0' + a0) as char);
-        line_buf.push('|');
-        line_buf.push((b'0' + a1) as char);
-        if pq[s] != crate::diploid::PQ_NONE { let _ = write!(line_buf, ":{}", pq[s]); }
-    }
-    ac
 }
 
 /// Build the phased diploid GT string for one variant row (`row` = the variant's
@@ -985,100 +959,6 @@ fn build_phased_gt_row(line_buf: &mut String, row: &[u8], n_samples: usize, clam
         line_buf.push((b'0' + g1) as char);
     }
     ac
-}
-
-// ---------------------------------------------------------------------------
-// write_phased_vcf
-// ---------------------------------------------------------------------------
-
-/// Write phased-only VCF (chip sites only, GT format).
-pub fn write_phased_vcf(
-    phased: &[u8],               // (n_chip, n_haps) row-major, PANEL orientation
-    target_markers: &[TargetMarker],
-    target_idx: &[usize],        // chip → target marker index
-    wgs_idx: &[usize],           // chip → WGS variant index (orders passthrough records)
-    sample_names: &[String],
-    n_chip: usize,
-    n_haps: usize,
-    transforms: &[u8],           // chip → allele-match transform (1 = REF/ALT-swapped)
-    output_path: &Path,
-    // Target records absent from the panel, written at their position.
-    passthrough: Option<&crate::io::passthrough::Passthrough>,
-    // SELPHI_DIPLOID_PQ: per (chip site, sample) phase quality, `diploid::PQ_NONE`
-    // where undefined. Adds the PQ FORMAT field; None writes GT alone.
-    pq: Option<&[u8]>,
-    // `--header-line` lines, written after ##source.
-    extra_header: &[String],
-    // The ##contig line(s): the panel's (`srp.metadata.contig_field`), with the input's
-    // length under `--contig-length-from-input`.
-    contig_field: &str,
-) -> std::io::Result<()> {
-    use std::io::{Write, BufWriter};
-
-    let n_samples = n_haps / 2;
-
-    let file = std::fs::File::create(output_path)?;
-    let bgzf = noodles_bgzf::io::multithreaded_writer::Builder::default()
-        .set_worker_count(std::num::NonZeroUsize::new(4).unwrap())
-        .build_from_writer(file);
-    let mut w = BufWriter::with_capacity(4 << 20, bgzf);
-
-    write_gt_vcf_header(&mut w, "", Some(contig_field), sample_names, pq.is_some(), extra_header)?;
-
-    let mut line_buf = String::with_capacity(n_samples * 6);
-    // Passthrough records go before the first panel variant past their position.
-    let mut pass_buf: Vec<u8> = Vec::new();
-    let mut next_pass = 0usize;
-    let mut write_pass = |w: &mut dyn Write, upto: usize, next_pass: &mut usize| -> std::io::Result<()> {
-        let Some(pass) = passthrough else { return Ok(()) };
-        let end = pass.anchored_in(0, upto).end;
-        if end > *next_pass {
-            pass_buf.clear();
-            for i in *next_pass..end { pass.append_vcf(i, 0..n_samples, &mut pass_buf); }
-            w.write_all(&pass_buf)?;
-            *next_pass = end;
-        }
-        Ok(())
-    };
-    for ci in 0..n_chip {
-        write_pass(&mut w, wgs_idx[ci] + 1, &mut next_pass)?;
-        let ti = target_idx[ci];
-        let tm = &target_markers[ti];
-        let slice = &phased[ci * n_haps..ci * n_haps + n_haps];
-        // The phased alleles are in PANEL orientation. A swap-reconciled site
-        // (transform=1) must be un-recoded back to the TARGET REF/ALT it is
-        // labelled with, else the emitted GT contradicts its own REF/ALT column.
-        // (transform=0 / --allele-match none → no flip → byte-identical.)
-        let flipped: Vec<u8>;
-        let row: &[u8] = if transforms.get(ci).copied().unwrap_or(0) == 1 {
-            flipped = slice.iter().map(|&a| 1 - a.min(1)).collect();
-            &flipped
-        } else {
-            slice
-        };
-        let site_pq = pq.map(|q| &q[ci * n_samples..(ci + 1) * n_samples])
-            .filter(|q| q.iter().any(|&x| x != crate::diploid::PQ_NONE));
-        let ac = match site_pq {
-            None => build_phased_gt_row(&mut line_buf, row, n_samples, false),
-            Some(q) => build_phased_gt_pq_row(&mut line_buf, row, q, n_samples),
-        };
-        let af = ac as f64 / n_haps as f64;
-        let format = if site_pq.is_some() { "GT:PQ" } else { "GT" };
-        writeln!(w, "{}\t{}\t.\t{}\t{}\t.\tPASS\tAF={:.4};AC={};AN={}\t{}\t{}",
-            tm.chrom, tm.pos, tm.ref_allele, tm.alt_allele, af, ac, n_haps, format, line_buf)?;
-    }
-    write_pass(&mut w, usize::MAX, &mut next_pass)?;
-
-    w.flush()?;
-    let mut bgzf = w.into_inner().map_err(|e| std::io::Error::other(e.to_string()))?;
-    bgzf.finish()?;
-
-    // Build a TBI index natively (no bcftools subprocess).
-    if let Err(e) = crate::srp::csi::build_tbi_index(output_path) {
-        selphi_info!("  WARN: TBI index build failed for {}: {} — VCF is still valid, just unindexed.", output_path.display(), e);
-    }
-
-    Ok(())
 }
 
 /// Write a phased PANEL VCF.gz: every cohort marker with phased GT.
@@ -1104,7 +984,7 @@ pub fn write_panel_vcf(
     let mut w = BufWriter::with_capacity(4 << 20, bgzf);
 
     let contig = markers.first().map(|m0| contig_lengths.apply_logged(&format!("##contig=<ID={}>", m0.chrom), |_| None).into_owned());
-    write_gt_vcf_header(&mut w, " (panel-phasing)", contig.as_deref(), sample_names, false, extra_header)?;
+    write_gt_vcf_header(&mut w, " (panel-phasing)", contig.as_deref(), sample_names, extra_header)?;
 
     let mut line_buf = String::with_capacity(n_samples * 4);
     for v in 0..n_var {
@@ -2331,7 +2211,7 @@ impl PanelVcfWriter {
         let mut w = BufWriter::with_capacity(4 << 20, bgzf);
         let contig = format!("##contig=<ID={}>", chrom);
         let contig = contig_lengths.apply_logged(&contig, |_| None);
-        write_gt_vcf_header(&mut w, " (panel-phasing)", Some(&contig), sample_names, false, extra_header)?;
+        write_gt_vcf_header(&mut w, " (panel-phasing)", Some(&contig), sample_names, extra_header)?;
         Ok(Self { w, n_samples: n_haps / 2, n_haps, line_buf: String::with_capacity(n_haps * 2), path: output_path.to_path_buf() })
     }
 

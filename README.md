@@ -143,8 +143,13 @@ writes a VCF.gz and a dosage table. `--map` also accepts one genome-wide map.
 selphi --refpanel panel.chr22.srp2 --input samples.vcf.gz --map chr22.map --out phased --phase-only
 ```
 
-Writes `phased.vcf.gz`. Needs genotype calls and a single-chromosome panel. An input that is already phased gives
-no output unless `--force-phasing` is added.
+Writes `phased.vcf.gz`: the input, with its records phased where the panel has them. Needs a VCF (not BCF) sorted
+by position, and a single-chromosome panel. A record is phased when it has one ALT allele of bases and no missing
+allele in any sample (a call whose FILTER is neither `PASS` nor `.` counts as missing, unless `--input-filter keep`); every other
+line is written as read, except that next to newly phased records a phased heterozygote with no `PS` is written unphased.
+An input that is already phased is written as read
+unless `--force-phasing` is added. `--drop-unmatched` leaves out the records not matched to the panel; `--phased-filter missing`
+writes FILTER `.` on them instead of `PASS`.
 
 ### Phased input
 

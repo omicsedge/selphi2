@@ -733,6 +733,12 @@ pub fn build_csi_index_data(bcf_path: &Path) -> io::Result<Vec<u8>> {
 
 /// Build a TBI (tabix) index for a VCF.gz file by scanning all records.
 /// Writes the .tbi file next to the VCF.gz.
+/// INFO/END of a VCF INFO column, if it has a numeric one.
+fn info_end(info: &[u8]) -> Option<i64> {
+    info.split(|&b| b == b';').find_map(|kv| kv.strip_prefix(b"END="))
+        .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
+}
+
 pub fn build_tbi_index(vcf_gz_path: &Path) -> io::Result<()> {
     let tbi_path = { let mut p = vcf_gz_path.as_os_str().to_owned(); p.push(".tbi"); std::path::PathBuf::from(p) };
     let out = build_tbi_index_data(vcf_gz_path)?;
@@ -822,14 +828,14 @@ pub fn build_tbi_index_data(vcf_gz_path: &Path) -> io::Result<Vec<u8>> {
         }
 
         // Data line: parse CHROM and POS
-        // Parse CHROM(0), POS(1), ID(2), REF(3) — need tabs 0..3
-        let mut tabs = [0usize; 4];
+        // Parse CHROM(0), POS(1), ID(2), REF(3) — need tabs 0..3; INFO(7) for END
+        let mut tabs = [0usize; 8];
         let mut nt = 0;
         for (i, &b) in line_buf.iter().enumerate() {
             if b == b'\t' {
-                if nt < 4 { tabs[nt] = i; }
+                if nt < 8 { tabs[nt] = i; }
                 nt += 1;
-                if nt >= 4 { break; }
+                if nt >= 8 { break; }
             }
         }
         if nt < 4 { continue; }
@@ -838,7 +844,17 @@ pub fn build_tbi_index_data(vcf_gz_path: &Path) -> io::Result<Vec<u8>> {
         let pos_str = std::str::from_utf8(&line_buf[tabs[0]+1..tabs[1]]).unwrap_or("0");
         let pos: i64 = pos_str.parse().unwrap_or(0) - 1; // VCF 1-based → 0-based
         if pos < 0 { continue; }
-        let rlen = (tabs[3] - tabs[2] - 1).max(1) as i64; // REF allele length
+        // The span tabix gives a line: to INFO/END when it has one (a gVCF block, a
+        // symbolic deletion), else its REF length.
+        let info = match nt {
+            0..=6 => None,
+            7 => Some(line_buf[tabs[6] + 1..].trim_ascii_end()),
+            _ => Some(&line_buf[tabs[6] + 1..tabs[7]]),
+        };
+        let rlen = match info.and_then(info_end) {
+            Some(end) if end > pos => end - pos,
+            _ => (tabs[3] - tabs[2] - 1).max(1) as i64,
+        };
 
         let ref_id = if let Some(&id) = contig_map.get(chrom) {
             id
@@ -1363,6 +1379,25 @@ mod tests {
         exp.extend_from_slice(&(nb.len() as i32).to_le_bytes());
         exp.extend_from_slice(nb);
         assert_eq!(got, exp);
+    }
+
+    #[test]
+    fn a_record_with_info_end_is_indexed_over_its_whole_span() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let vcf = dir.path().join("end.vcf.gz");
+        let mut w = noodles_bgzf::io::Writer::new(std::fs::File::create(&vcf).unwrap());
+        w.write_all(b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+22\t100\t.\tA\t<DEL>\t.\t.\tSVTYPE=DEL;END=40000\n22\t35000\t.\tA\tG\t.\t.\t.\n22\t50000\t.\tA\tG\t.\t.\t.\n").unwrap();
+        w.try_finish().unwrap();
+        let idx = parse_tbi_data(&build_tbi_index_data(&vcf).unwrap()).unwrap();
+        // Windows 0-2 (to 49,151) start at the deletion, which reaches 40,000 (by REF length alone
+        // window 2 would start at the SNV at 35,000); window 3 at the SNV at 50,000.
+        let lin = &idx.linear[0];
+        assert_eq!(lin.len(), 4);
+        assert!(lin[0] == lin[1] && lin[1] == lin[2] && lin[2] < lin[3], "{lin:?}");
+        assert_eq!(info_end(b"SVTYPE=DEL;END=40000"), Some(40000));
+        assert_eq!(info_end(b"BLOCKEND=5;XEND=7"), None);
     }
 
     #[test]

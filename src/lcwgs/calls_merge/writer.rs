@@ -168,32 +168,8 @@ impl OutWriter {
         Ok(())
     }
 
-    /// Move a previous pair aside, rename the new one into place, then drop the previous one. On a
-    /// failure the new names are taken back and the previous pair restored; a failed restoration
-    /// is reported with the error that caused it.
     fn publish(&self) -> std::io::Result<()> {
-        use std::fs::{remove_file, rename};
-        let pairs = [(&self.tmp, &self.path, &self.prev), (&self.tbi_tmp, &self.tbi, &self.tbi_prev)];
-        let undo = |placed: usize, moved: &[bool; 2], e: std::io::Error| -> std::io::Error {
-            let mut failed: Vec<String> = Vec::new();
-            for (_, fin, _) in &pairs[..placed] { if let Err(x) = remove_file(fin) { failed.push(format!("{}: {x}", fin.display())); } }
-            for (k, (_, fin, prev)) in pairs.iter().enumerate() {
-                if moved[k] && let Err(x) = rename(prev, fin) { failed.push(format!("{} -> {}: {x}", prev.display(), fin.display())); }
-            }
-            if failed.is_empty() { e } else { std::io::Error::other(format!("{e}; restoring the previous output failed too: {}", failed.join("; "))) }
-        };
-        let mut moved = [false; 2];
-        for (k, (_, fin, prev)) in pairs.iter().enumerate() {
-            if std::fs::symlink_metadata(fin).is_ok() {
-                if let Err(e) = rename(fin, prev) { return Err(undo(0, &moved, e)); }
-                moved[k] = true;
-            }
-        }
-        for (k, (tmp, fin, _)) in pairs.iter().enumerate() {
-            if let Err(e) = rename(tmp, fin) { return Err(undo(k, &moved, e)); }
-        }
-        for (k, (_, _, prev)) in pairs.iter().enumerate() { if moved[k] { let _ = remove_file(prev); } }
-        Ok(())
+        crate::common::utils::publish(&[(&self.tmp, &self.path, &self.prev), (&self.tbi_tmp, &self.tbi, &self.tbi_prev)])
     }
 }
 

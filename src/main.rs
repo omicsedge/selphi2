@@ -91,6 +91,7 @@ fn main() {
     // passing two would silently run only one). At most one allowed.
     {
         let mut modes: Vec<&str> = Vec::new();
+        if args.phase_only { modes.push("--phase-only"); }
         if args.phase_panel { modes.push("--phase-panel"); }
         if args.evaluate.is_some() { modes.push("--evaluate"); }
         if args.index.is_some() { modes.push("--index"); }
@@ -994,7 +995,8 @@ run per chromosome with a single-chr .srp2, or drop --phase-only");
     let target_path = required(args.input.as_deref(), "--input is required");
     let output_path = required(args.out.as_deref(), "--out is required");
     selphi::common::utils::refuse_overwrite(&[target_path], &[
-        selphi::common::utils::out_path(Path::new(output_path), if args.bcf { "bcf" } else { "vcf.gz" })]).unwrap_or_else(|f| exit_with(&f));
+        // --phase-only always writes VCF.gz.
+        selphi::common::utils::out_path(Path::new(output_path), if args.bcf && !args.phase_only { "bcf" } else { "vcf.gz" })]).unwrap_or_else(|f| exit_with(&f));
 
     // Auto-detect multi-chr SRP and delegate to native orchestrator
     if let Ok(3) = selphi::srp::multi_chr_reader::detect_srp_version(&args.refpanel) {

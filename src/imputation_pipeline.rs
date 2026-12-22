@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use selphi::{selphi_info, selphi_debug, selphi_step, selphi_error};
 use selphi::srp::SrpReader;
 use selphi::genmap;
-use selphi::io::target_io::{read_target_vcf, write_phased_vcf, extract_target_alleles, intersect_variants,
+use selphi::io::target_io::{read_target_vcf, extract_target_alleles, intersect_variants,
     extract_target_site_confidence, align_confidence_to_chip,
     extract_target_site_confidence_per_sample, align_confidence_to_chip_per_sample};
 use selphi::imputation::windows::compute_imputation_windows_within;
@@ -549,7 +549,7 @@ male chrX): phasing on all {} called sites", scaffold.indices.len());
             match &d {
                 Some(d) => selphi_step!("Ancestry phase check, sequencing density: {} markers among the scaffold sites ({} labelled panel samples per group)",
                     d.markers.len(), d.t.n_per_group),
-                None => selphi_info!("  SELPHI_ANC_POST: the panel lacks a labelled 1000 Genomes sample in some group; no check"),
+                None => selphi_info!("  SELPHI_ANC_POST: no check (the panel lacks a labelled 1000 Genomes sample in some group, or no scaffold site is a marker)"),
             }
             anc_dense_panel = d;
         }
@@ -879,6 +879,21 @@ fn build_passthrough(
     Some(pass)
 }
 
+/// Writes the `--phase-only` output (see `selphi::io::phase_only`); exits on failure.
+#[allow(clippy::too_many_arguments)]
+fn write_phase_only(
+    args: &Args, target_path: &str, output_path: &str, target_markers: &[selphi::io::target_io::TargetMarker],
+    target_idx: &[usize], n_samples: usize, phased: Option<&selphi::io::phase_only::Phased>, contig_field: &str, chrom: &str,
+) {
+    let out = selphi::common::utils::out_path(Path::new(output_path), "vcf.gz");
+    let o = selphi::io::phase_only::Options {
+        chrom, header_lines: &args.header_line, contig_field, drop_unmatched: args.drop_unmatched, filter: args.phased_filter,
+    };
+    let counts = selphi::io::phase_only::write(target_path, &out, target_markers, target_idx, n_samples, phased, &o)
+        .unwrap_or_else(|e| crate::exit_on_io(&e, || selphi_error!("Failed to write the phase-only VCF: {}", e)));
+    selphi_step!("Phase-only VCF: {} ({})", out.display(), counts);
+}
+
 /// Read the target VCF/BCF (samples, variants, genotypes, phased flag) and
 /// intersect its markers against the reference panel. Pure code-motion out of
 /// `run`: same calls, same timing/logging, same `n_chip == 0` abort. Aborts the
@@ -895,8 +910,17 @@ fn load_and_intersect(args: &Args, target_path: &str, srp: &SrpReader) -> Loaded
 
     // 3. Variant intersection (merge-join on sorted positions)
     let t0_isect = std::time::Instant::now();
-    let (mut wgs_idx, mut target_idx, mut allele_transforms) =
-        intersect_variants(srp, &target_markers, args.allele_match);
+    // --phase-only: only phaseable records meet the panel (selphi::io::phase_only).
+    let (mut wgs_idx, mut target_idx, mut allele_transforms) = if args.phase_only {
+        let ok = selphi::io::phase_only::eligible(target_path, &target_markers, &target_genotypes, srp.chromosome())
+            .unwrap_or_else(|e| crate::exit_on_io(&e, || selphi_error!("{}", e)));
+        let keep: Vec<usize> = (0..target_markers.len()).filter(|&t| ok[t]).collect();
+        let phaseable: Vec<_> = keep.iter().map(|&t| target_markers[t].clone()).collect();
+        let (w, t, a) = intersect_variants(srp, &phaseable, args.allele_match);
+        (w, t.into_iter().map(|i| keep[i]).collect(), a)
+    } else {
+        intersect_variants(srp, &target_markers, args.allele_match)
+    };
     selphi_debug!("  Intersect: {:.1}ms", t0_isect.elapsed().as_secs_f64() * 1000.0);
     selphi_step!("Shared markers: {} ({:.1}% of target)",
         wgs_idx.len(), wgs_idx.len() as f64 / target_markers.len() as f64 * 100.0);
@@ -943,7 +967,7 @@ fn load_and_intersect(args: &Args, target_path: &str, srp: &SrpReader) -> Loaded
     }
     let n_chip = wgs_idx.len();
 
-    if n_chip == 0 {
+    if n_chip == 0 && !args.phase_only {
         selphi_error!("No shared variants between reference and target.");
         std::process::exit(1);
     }
@@ -1125,13 +1149,25 @@ pub fn run(args: &Args, target_path: &str, output_path: &str) {
         std::process::exit(2);
     }
 
+    if args.phase_only {
+        selphi::io::phase_only::refuse_bcf(target_path).unwrap_or_else(|e| crate::exit_on_io(&e, || selphi_error!("{}", e)));
+    }
     // 2-3. Read the target VCF + intersect against the panel (see `load_and_intersect`).
     let LoadedTarget {
         sample_names, target_markers, target_genotypes, is_phased,
         n_samples, n_haps, wgs_idx, target_idx, allele_transforms, n_chip, matched_idx, uncalled_typed, filled_typed,
         all_sites,
     } = load_and_intersect(args, target_path, &srp);
-    let passthrough = build_passthrough(args, target_path, &srp, &target_markers, &matched_idx, all_sites);
+    // --phase-only writes its output from the input itself (selphi::io::phase_only).
+    let passthrough = if args.phase_only { None } else {
+        build_passthrough(args, target_path, &srp, &target_markers, &matched_idx, all_sites)
+    };
+    if args.phase_only && (n_chip == 0 || (is_phased && !args.force_phasing)) {
+        selphi_step!("{}", if n_chip == 0 { "--phase-only: no phaseable record matches the panel, nothing to phase" }
+            else { "--phase-only: the input is phased (or has no heterozygous call to phase); written as given (--force-phasing re-phases it)" });
+        write_phase_only(args, target_path, output_path, &target_markers, &target_idx, n_samples, None, &contig_field, srp.chromosome());
+        return;
+    }
 
     // --refine / no-call input confidence + the re-route threshold. See
     // `build_target_confidence` for the full rationale.
@@ -1247,6 +1283,11 @@ pub fn run(args: &Args, target_path: &str, output_path: &str) {
         ref_positions.iter().copied().max().unwrap_or(0),
         &filled_mask, &split_mask,
     );
+    if args.phase_only && !haploid_resets.is_empty() && targ_alleles.iter().all(|&a| a > 1) {
+        selphi_step!("--phase-only: every matched call is a heterozygote of a haploid sample, nothing to phase");
+        write_phase_only(args, target_path, output_path, &target_markers, &target_idx, n_samples, None, &contig_field, srp.chromosome());
+        return;
+    }
     crate::prephase::mark_nocalls(&haploid_resets, n_chip, n_samples,
         &mut target_site_conf, &mut target_site_conf_per_sample);
     let par_conf = crate::prephase::par_collapsed_conf();
@@ -1332,13 +1373,12 @@ when it agrees with the re-phased one (--keep-input-phase imputes on the given p
         });
 
         if args.phase_only {
-            let out_path = selphi::common::utils::out_path(Path::new(output_path), "vcf.gz");
-            write_phased_vcf(
-                &pr.phased_alleles, &target_markers, &target_idx, &wgs_idx,
-                &sample_names, n_chip, n_haps, &allele_transforms, &out_path,
-                passthrough.as_ref(), pr.phase_quality.as_deref(), &args.header_line, &contig_field,
-            ).unwrap_or_else(|e| { selphi_error!("Failed to write phased VCF: {}", e); std::process::exit(1) });
-            selphi_step!("Phase-only VCF: {}", out_path.display());
+            let phased = selphi::io::phase_only::Phased {
+                alleles: &pr.phased_alleles, transforms: &allele_transforms, pq: pr.phase_quality.as_deref(),
+                haploid: &haploid_resets,
+            };
+            write_phase_only(args, target_path, output_path, &target_markers, &target_idx, n_samples, Some(&phased),
+                &contig_field, srp.chromosome());
             selphi_info!("\nTotal: {:.0}s | Peak memory: {:.0} MB",
                 start_time.elapsed().as_secs_f64(), selphi::log::peak_mem_mb());
             return;
@@ -1404,10 +1444,6 @@ when it agrees with the re-phased one (--keep-input-phase imputes on the given p
             (pr.phased_alleles, pr.ref_bm_full, extra_phased)
         }
     } else {
-        if args.phase_only {
-            selphi_info!("WARNING: --phase-only requested but input is already phased. Nothing to do (pass --force-phasing to re-phase).");
-            return;
-        }
         // Say it out loud. A target whose GT are pipe-separated skips the phasing
         // engine entirely, and the only prior hint was `phased=true` buried in the
         // target line. That silence is how data/target/chr22_801s_chip_unphased.vcf.gz

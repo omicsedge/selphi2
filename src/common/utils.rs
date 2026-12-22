@@ -87,6 +87,38 @@ pub fn refuse_overwrite(inputs: &[&str], outputs: &[std::path::PathBuf]) -> Resu
     Ok(())
 }
 
+/// Give finished files (an output and its index) their names: each `(temporary, final, aside)`.
+/// Previous files are moved aside, the new ones renamed into place, then the previous ones dropped.
+/// On a failure the new names are taken back and the previous files restored; a failed restoration
+/// is reported with the error that caused it.
+pub fn publish(files: &[(&std::path::Path, &std::path::Path, &std::path::Path)]) -> std::io::Result<()> {
+    use std::fs::{remove_file, rename};
+    let undo = |placed: usize, moved: &[bool], e: std::io::Error| -> std::io::Error {
+        let mut failed: Vec<String> = Vec::new();
+        for (_, fin, _) in &files[..placed] { if let Err(x) = remove_file(fin) { failed.push(format!("{}: {x}", fin.display())); } }
+        for (k, (_, fin, prev)) in files.iter().enumerate() {
+            if moved[k] && let Err(x) = rename(prev, fin) { failed.push(format!("{} -> {}: {x}", prev.display(), fin.display())); }
+        }
+        if failed.is_empty() { e } else { std::io::Error::other(format!("{e}; restoring the previous output failed too: {}", failed.join("; "))) }
+    };
+    let mut moved = vec![false; files.len()];
+    for (k, (_, fin, prev)) in files.iter().enumerate() {
+        if let Ok(m) = std::fs::symlink_metadata(fin) {
+            if m.is_dir() { return Err(undo(0, &moved, std::io::Error::other(format!("{} is a directory", fin.display())))); }
+            if std::fs::symlink_metadata(prev).is_ok() {
+                return Err(undo(0, &moved, std::io::Error::other(format!("{} already exists", prev.display()))));
+            }
+            if let Err(e) = rename(fin, prev) { return Err(undo(0, &moved, e)); }
+            moved[k] = true;
+        }
+    }
+    for (k, (tmp, fin, _)) in files.iter().enumerate() {
+        if let Err(e) = rename(tmp, fin) { return Err(undo(k, &moved, e)); }
+    }
+    for (k, (_, _, prev)) in files.iter().enumerate() { if moved[k] { let _ = remove_file(prev); } }
+    Ok(())
+}
+
 #[cfg(test)]
 mod refuse_overwrite_tests {
     #[test]

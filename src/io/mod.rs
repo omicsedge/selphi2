@@ -20,6 +20,7 @@ pub mod pgen_output;
 pub mod selfdecode_output;
 pub mod target_io;
 pub mod passthrough;
+pub mod phase_only;
 pub mod contig_length;
 pub mod variant_only;
 pub mod allele_norm;
