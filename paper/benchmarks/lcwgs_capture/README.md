@@ -11,7 +11,7 @@ access configuration; GIAB truth sets are public (`s3://giab/release/`, `--no-si
 | `run_bam_arm.sh <N>` | Selphi native pileup arm (`--bam --reference`, BAQ on) |
 | `repro_chr22.sh` | reproducibility gate (identical output from the same GL VCFs) |
 | `run_multisample_timing.sh`, `run_ms12.sh` | quiet-machine timing, 1 / 6 / 12 samples, both tools |
-| `concordance.py` | genotype concordance vs GIAB truth inside the high-confidence BED, typed sites excluded, by panel MAF |
+| `concordance.py` | genotype concordance vs GIAB truth inside the high-confidence BED, typed sites excluded, by panel MAF (looked up by position and alleles) |
 
 GLIMPSE2 requires a reference panel without monomorphic sites (its `--bam-file` path aborts otherwise);
 `run_multichr.sh` builds one shared polymorphic-only panel used by both tools.

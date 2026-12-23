@@ -21,8 +21,7 @@ fi
 say "R1: samples in the leak-free panel: $(bcftools query -l panel22_noleak.bcf | wc -l)"
 if [ ! -f af22.tsv ]; then
   bcftools +fill-tags panel22_noleak.bcf -Ou -- -t AF 2>/dev/null \
-    | bcftools query -f '%CHROM\t%POS\t%AF\n' \
-    | awk '{print "chr"$1"\t"$2"\t"$3}' > af22.tsv
+    | bcftools query -f 'chr%CHROM\t%POS\t%REF\t%ALT\t%INFO/AF\n' > af22.tsv
 fi
 say "R1: AF calculated for $(wc -l < af22.tsv) sites"
 

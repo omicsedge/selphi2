@@ -48,8 +48,8 @@ if [ ! -s $D/alleles.tsv.gz ]; then
   bcftools query -f '%CHROM\t%POS\t%REF,%ALT\n' $D/panel_noleak.bcf | awk 'length($3)==3' | bgzip > $D/alleles.tsv.gz && tabix -s1 -b2 -e2 -f $D/alleles.tsv.gz
   zcat $D/alleles.tsv.gz | awk '{print "chr"$1"\t"($2-1)"\t"$2}' > $D/regions_chr.bed
 fi
-[ -s $D/af.tsv ] || bcftools query -f 'chr%CHROM\t%POS\t%INFO/AF\n' $D/panel_noleak.bcf 2>/dev/null | awk '$3!="."' > $D/af.tsv
-[ -s $D/af.tsv ] || bcftools +fill-tags $D/panel_noleak.bcf -Ou -- -t AF | bcftools query -f 'chr%CHROM\t%POS\t%INFO/AF\n' > $D/af.tsv
+[ -s $D/af.tsv ] || bcftools query -f 'chr%CHROM\t%POS\t%REF\t%ALT\t%INFO/AF\n' $D/panel_noleak.bcf 2>/dev/null | awk '$5!="."' > $D/af.tsv
+[ -s $D/af.tsv ] || bcftools +fill-tags $D/panel_noleak.bcf -Ou -- -t AF | bcftools query -f 'chr%CHROM\t%POS\t%REF\t%ALT\t%INFO/AF\n' > $D/af.tsv
 
 # ---------- 4. chunk GLIMPSE2 ----------
 [ -s $D/chunks.txt ] || { say "chunk"; $G2/chunk/bin/GLIMPSE2_chunk --input $D/panel_g2.bcf --region chr$N --output $D/chunks.txt --map $GMAP --sequential > $D/chunk.log 2>&1; }

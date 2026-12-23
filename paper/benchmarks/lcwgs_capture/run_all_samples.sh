@@ -110,9 +110,11 @@ for S in "${SAMPLES[@]}"; do
     for V in hard lcwgs; do
       F="${S}_imp_${V}.vcf.gz"
       if [ -f "$F" ]; then
+        # panel-polymorphic SNPs only, as in the GLIMPSE2 comparison
         bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t[%GT]\n' "$F" 2>/dev/null \
-          | awk 'length($3)==1 && length($4)==1 {c=$1; sub(/^chr/,"",c); print "chr"c"\t"$2"\t"$3"\t"$4"\t"$5}' > ${S}_imp_${V}.tsv
-        awk '{print $1"\t"$2"\t"$3"\t"$4}' ${S}_imp_${V}.tsv > ${S}_imp_${V}_sites.tsv
+          | awk 'length($3)==1 && length($4)==1 {c=$1; sub(/^chr/,"",c); print "chr"c"\t"$2"\t"$3"\t"$4"\t"$5}' \
+          | awk 'NR==FNR {if ($5>0 && $5<1) p[$1,$2,$3,$4]; next} ($1,$2,$3,$4) in p' af22.tsv - > ${S}_imp_${V}.tsv
+        cut -f1-4 ${S}_imp_${V}.tsv > ${S}_imp_${V}_sites.tsv
         python3 concordance.py --label "${S}_imputed_${V}" \
           --sites ${S}_imp_${V}_sites.tsv --calls ${S}_imp_${V}.tsv --truth ${S}_truth22.tsv \
           --bed "${TRUTHB[$S]}" --exclude typed_chr22.txt --af af22.tsv \
