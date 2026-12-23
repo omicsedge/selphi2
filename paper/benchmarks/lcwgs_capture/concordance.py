@@ -87,7 +87,7 @@ ap.add_argument("--calls", required=True)
 ap.add_argument("--truth", required=True)
 ap.add_argument("--bed", required=True)
 ap.add_argument("--exclude")
-ap.add_argument("--af", help="TSV chrom pos af (panel ALT allele frequency) for MAF-stratified metrics")
+ap.add_argument("--af", help="TSV chrom pos ref alt af (panel ALT allele frequency) for MAF-stratified metrics")
 ap.add_argument("--out", required=True)
 ap.add_argument("--label", default="")
 a = ap.parse_args()
@@ -97,15 +97,17 @@ if a.af:
     with open(a.af) as f:
         for line in f:
             p = line.split()
-            if len(p) >= 3:
-                try:
-                    af_map[(p[0], int(p[1]))] = float(p[2])
-                except ValueError:
-                    pass
+            if len(p) != 5:
+                raise SystemExit(f"{a.af}: expected chrom pos ref alt af; delete it and rebuild it")
+            try:
+                # keyed by allele: an indel can share the position of a SNP
+                af_map[(p[0], int(p[1]), p[2], p[3])] = float(p[4])
+            except ValueError:
+                pass
 
 
-def af_bin(key):
-    af = af_map.get(key)
+def af_bin(key, ref, alt):
+    af = af_map.get((*key, ref, alt))
     if af is None:
         return "unknown"
     maf = min(af, 1 - af)
@@ -168,7 +170,7 @@ for key, (ref, alt) in sites.items():
         continue
     conf[tclass][cclass] += 1
     if af_map:
-        bin_conf[af_bin(key)][tclass][cclass] += 1
+        bin_conf[af_bin(key, ref, alt)][tclass][cclass] += 1
 
 n_eval = sum(sum(r) for r in conf)
 n_correct = sum(conf[i][i] for i in range(3))
