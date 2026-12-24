@@ -352,10 +352,10 @@ pub struct HapCarry {
 /// the HMM runs at the default and measures its posterior mass outside the match set
 /// (`hmm::unmatched_posterior_mean`); above `lo` the floor rises linearly to `max` at
 /// `hi`, the HMM runs again at that floor, and the haplotype keeps it in later windows.
-/// Calibrated on GIAB chr21 x the 75,552-hap v3 panel with errors injected: the best
+/// Calibrated on GIAB chr21 x the 75,552-hap panel with errors injected: the best
 /// floor is 0.025 error-free (mass 0.0004), 0.05 at 0.2% (0.0010), 0.07 at 0.5-1%
 /// (0.0020-0.0035). Error-free targets stay at the default (MESA 100 x TOPMed: 0 of 200
-/// haplotypes raised; GIAB template 0 of 12). On six consumer arrays (GSA) x v3 it raised
+/// haplotypes raised; GIAB template 0 of 12). On six consumer arrays (GSA) x that panel it raised
 /// per-sample R2 on chr14, chr20 and chr22 for 18 of 18 person-chromosomes (median +0.0005).
 /// Measuring in every window instead (a second pass wherever it rises) moved six users'
 /// chr20 by -0.00003..-0.00009 and chrX by +0.00001..+0.00018, so the first window decides.

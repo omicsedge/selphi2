@@ -413,7 +413,7 @@ fn compute_estimate_mb(
     // index (srp::index: positions, one REF/ALT arena with offsets, each chromosome
     // name once) plus the variant-ID and original-ID columns (an arena + offsets
     // each). RSS right after "Loaded SRP: 17,900,635 variants" on TOPMed chr20 is
-    // 1,396 MiB = ~82 B/variant (v3 chr20 450 MiB / 4.63M = ~102 B, 1KG chr22
+    // 1,396 MiB = ~82 B/variant (75,552-hap panel chr20 450 MiB / 4.63M = ~102 B, 1KG chr22
     // 180 MiB / 1.07M = ~176 B, the difference being fixed reader overhead). 82 is
     // used. The per-variant String layout it replaced was 4,455 MiB on that load
     // (this term charged 241 B then).

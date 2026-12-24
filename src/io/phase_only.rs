@@ -654,14 +654,14 @@ mod tests {
 22\t10\t.\tA\tC\t.\t.\t.\tGT\t0/1\t1/1\n").unwrap();
         let m = vec![marker("22", 10, "A", "C")];
         let out = dir.path().join("o.vcf.gz");
-        let lines = ["##imputation_panel=v3.reference.bcf".to_string()];
+        let lines = ["##imputation_panel=panel.reference.bcf".to_string()];
         let o = Options { header_lines: &lines, filter: PhasedFilter::Missing, ..opts(false) };
         let pq = [7u8, crate::diploid::PQ_NONE];
         let p = Phased { alleles: &[0, 1, 1, 1], transforms: &[0], pq: Some(&pq), haploid: &[] };
         write(path.to_str().unwrap(), &out, &m, &[0], 2, Some(&p), &o).unwrap();
         let got = lines_of(&out);
         assert_eq!(got.last().unwrap(), "22\t10\t.\tA\tC\t.\t.\tAF=0.7500;AC=3;AN=4\tGT:PQ\t0|1:7\t1|1");
-        assert!(got.iter().any(|l| l == "##imputation_panel=v3.reference.bcf"));
+        assert!(got.iter().any(|l| l == "##imputation_panel=panel.reference.bcf"));
         assert!(got.iter().any(|l| l == "##contig=<ID=22>"));
         assert!(got.iter().any(|l| l.starts_with("##FORMAT=<ID=PQ,")));
     }
