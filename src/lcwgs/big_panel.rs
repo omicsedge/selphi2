@@ -9,9 +9,9 @@
 //! members harvested most often ([`CapOrder::Score`]; ties by a priority keyed
 //! by the panel's sample IDs, `faithful_select::hap_priority`), without the
 //! rare-carrier augmentation, in two Gibbs chains of 20 iterations (15 main; seeds 1000
-//! apart, dosages averaged), at every coverage. The previous default took the first
-//! 4,986 in GLIMPSE2's rank order, emitted by index, and `LCWGS_KMAX` (3000) then kept
-//! the lowest indices: what was left depended on the order the panel lists its samples
+//! apart, dosages averaged), at every coverage. The previous default took the
+//! first `round(0.066 n_ref)` (4,986 of 75,552) in GLIMPSE2's rank order, emitted by
+//! index, and above 3,000 `LCWGS_KMAX` then kept the lowest indices: what was left depended on the order the panel lists its samples
 //! in (Han Chinese HG005-HG007 96.7% non-reference concordance on one panel, 97.8%
 //! on the same panel reversed) and no rare carrier fitted. The cap by count reads no
 //! index (except to break ties on a panel without one distinct ID per sample), so a
@@ -22,9 +22,9 @@
 //!
 //! Measured on a 75,552-haplotype panel (chr22, true reads, SNP non-reference
 //! concordance): HG002-HG004 at 0.6 / 1.3 / 2.3 / 4x 99.21 / 99.31 / 99.41 / 99.50%
-//! (previous default 99.09 / 99.19 / 99.36 / 99.44, GLIMPSE2 99.07 / 99.10 / 99.27
-//! / 99.33), HG005-HG007 96.43 / 97.70 / 98.45 / 98.90% (94.81 / 96.70 / 97.61 / 98.31;
-//! 95.94 / 97.46 / 98.14 / 98.65). Twenty 1000 Genomes samples the design was not chosen
+//! (previous default 99.09 / 99.19 / 99.36 / 99.44, GLIMPSE2 98.99 / 99.07 / 99.26
+//! / 99.30), HG005-HG007 96.43 / 97.70 / 98.45 / 98.90% (94.81 / 96.70 / 97.61 / 98.31;
+//! 96.03 / 97.41 / 98.15 / 98.64). Twenty 1000 Genomes samples the design was not chosen
 //! on, on the panel without 1000 Genomes, against GLIMPSE2 on the same panel (mean
 //! difference, SE over samples): 1x +0.054 pp (0.024), dosage R2 +0.0006 (19 of 20
 //! samples); 4x +0.015 (0.015), R2 +0.0008 (20 of 20), a sixth fewer false non-reference
