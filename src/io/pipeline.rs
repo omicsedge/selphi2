@@ -65,7 +65,7 @@ pub(crate) struct WindowSetup<'a> {
     /// Per-variant `CHROM\tPOS\tID\tREF\tALT`, built only for the Parquet
     /// writer (empty otherwise; the VCF writers format it per row, see
     /// `push_vid_prefix`). A whole-chromosome window held one heap `Vec` per
-    /// panel variant here: ~3M on the v3 panel's chr22, built serially.
+    /// panel variant here: ~3M on the 75,552-haplotype panel's chr22, built serially.
     pub vid_prefixes: Vec<Vec<u8>>,
     pub an_str: Vec<u8>,
     /// R4b: per-(chip-site, sample) input confidence, row-major

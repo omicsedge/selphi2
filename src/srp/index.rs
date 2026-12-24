@@ -4,7 +4,7 @@
 //! The readers used to hold one `Variant { chr: String, pos, ref_allele: String,
 //! alt_allele: String }` per variant and one `String` per ID: three heap blocks plus an
 //! 80-byte record per variant, and a 24-byte header plus a heap block per ID. On chr20 of
-//! the 75,552-haplotype v3 panel (4.63 M variants) that was ~1.1 GB of a 2.6 GB one-user
+//! the 75,552-haplotype panel (4.63 M variants) that was ~1.1 GB of a 2.6 GB one-user
 //! run. Here every column is one allocation: positions in a `Vec<i64>`, REF and ALT in one
 //! byte arena with offsets, the chromosome name once per distinct name (a per-variant
 //! number only when a panel's index holds more than one name), and each ID column one

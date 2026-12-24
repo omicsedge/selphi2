@@ -592,7 +592,7 @@ mod tests {
         write_bgzf_vcf(&b0, "S0", "22\t100\t.\tA\tG\t.\tPASS\t.\tGT:DS:AP1:AP2\t0|1:0.9:0.2:0.7");
         write_bgzf_vcf(&b1, "S1", "22\t100\t.\tA\tG\t.\tPASS\t.\tGT:DS:AP1:AP2\t1|1:2:1:1");
         let names = vec!["S0".to_string(), "S1".to_string()];
-        let extra = vec!["##imputation_panel=v3.reference.bcf".to_string(), "##b=2".to_string()];
+        let extra = vec!["##imputation_panel=panel.reference.bcf".to_string(), "##b=2".to_string()];
         for no_ap in [false, true] {
             let out = dir.path().join(format!("gp{no_ap}.vcf.gz"));
             merge_batch_vcfs(&[b0.clone(), b1.clone()], &out, &names, "##contig=<ID=22>", "test", no_ap, true, &extra).unwrap();
@@ -601,7 +601,7 @@ mod tests {
             let lines: Vec<&str> = text.lines().collect();
             assert!(lines[1].starts_with("##source="));
             assert_eq!(&lines[2..4], &extra[..]);
-            assert_eq!(text.matches("##imputation_panel=v3.reference.bcf\n").count(), 1);
+            assert_eq!(text.matches("##imputation_panel=panel.reference.bcf\n").count(), 1);
             assert!(text.contains("##FORMAT=<ID=GP,Number=G,Type=Float"));
             let rec = lines.last().unwrap();
             let want = if no_ap { "GT:DS:GP\t0|1:0.9:0.24,0.62,0.14\t1|1:2:0,0,1" }

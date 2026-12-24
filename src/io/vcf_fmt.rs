@@ -379,15 +379,15 @@ mod header_gp_tests {
 
     #[test]
     fn header_line_validation() {
-        for ok in ["##imputation_panel=v3.reference.bcf", "##a=", "##note=two words\tand a tab",
+        for ok in ["##imputation_panel=panel.reference.bcf", "##a=", "##note=two words\tand a tab",
                    "##source=other", "##source=DRAGEN_SNV", "##sources=Selphi", "##fileformatX=1", "##INFOs=1",
-                   "##imputation=<ID=x,Panel=v3>", "##a=<ID=x>", "##a=<ID=>", "##a=<_k.1=v w,B=\"q, \\\"x\\\" >\">",
+                   "##imputation=<ID=x,Panel=p1>", "##a=<ID=x>", "##a=<ID=>", "##a=<_k.1=v w,B=\"q, \\\"x\\\" >\">",
                    "##a=<ID=x,Description=\"\">", "##a=<ID=x,L=[1,2,3]>", "##a=<ID=x,N=<y,z>>", "##a=<ID=a\"b>",
                    "##a=<ID=x,D=\" lead\">", "##a=<ID=x,D=\"\\\\\">", "##PEDIGREE=<Name_0=G0-ID,Name_1=G1-ID>",
                    "##a=b<c", "##a= <x", "##a=<ID=x;A=1>"] {
             assert_eq!(parse_header_line(ok).as_deref(), Ok(ok), "{ok}");
         }
-        for bad in ["imputation_panel=v3", "#imputation_panel=v3", "##", "##no_equals", "##=value",
+        for bad in ["imputation_panel=p1", "#imputation_panel=p1", "##", "##no_equals", "##=value",
                     "##key with space=1", "##a=1\n##b=2", "##a=1\r", "##a=1\n",
                     "##fileformat=VCFv4.3", "##FILEFORMAT=VCFv4.2", "##INFO=<ID=X,Number=1,Type=Integer,Description=\"x\">",
                     "##FORMAT=<ID=GP>", "##FILTER=<ID=q10>", "##contig=<ID=22>", "##Contig=<ID=22>", "",
@@ -421,13 +421,13 @@ mod header_gp_tests {
 
     #[test]
     fn extra_lines_follow_source_once_in_order() {
-        let extra = vec!["##imputation_panel=v3.reference.bcf".to_string(), "##run=7".to_string()];
+        let extra = vec!["##imputation_panel=panel.reference.bcf".to_string(), "##run=7".to_string()];
         let mut h = Vec::new();
         write_imputation_vcf_header(&mut h, &["S1".into()], "##contig=<ID=22>", "2", false, true, &extra, "").unwrap();
         let text = String::from_utf8(h).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[1].starts_with("##source="));
-        assert_eq!(&lines[2..4], &["##imputation_panel=v3.reference.bcf", "##run=7"]);
+        assert_eq!(&lines[2..4], &["##imputation_panel=panel.reference.bcf", "##run=7"]);
         for l in &extra { assert_eq!(lines.iter().filter(|x| *x == l).count(), 1); }
         assert!(text.contains(&format!("##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"{GP_DESCRIPTION}\">\n##contig")));
         // No extra lines, no GP: the header every default run writes.
@@ -435,7 +435,7 @@ mod header_gp_tests {
         write_imputation_vcf_header(&mut d, &["S1".into()], "##contig=<ID=22>", "2", false, false, &[], "").unwrap();
         let d = String::from_utf8(d).unwrap();
         assert!(!d.contains("ID=GP"));
-        assert_eq!(text.replace("##imputation_panel=v3.reference.bcf\n##run=7\n", "")
+        assert_eq!(text.replace("##imputation_panel=panel.reference.bcf\n##run=7\n", "")
             .replace(&format!("##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"{GP_DESCRIPTION}\">\n"), ""), d);
     }
 

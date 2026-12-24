@@ -155,7 +155,7 @@ pub const LONG_ALLELE_MARKER: [u8; 8] = i64::MIN.to_le_bytes();
 /// and alt bytes. A length below 255 is its byte; a longer field (a structural
 /// variant's allele) writes 255 and its length as a u32 LE right after the three
 /// length bytes, and the section is then marked by [`finish_vbin`]. Long alleles
-/// account for 53,791 variants of the v3 panel and about 70 non-reference
+/// account for 53,791 variants of the 75,552-haplotype panel and about 70 non-reference
 /// calls per individual; preserving them avoids losing those imputation targets.
 #[inline]
 pub fn push_variant_vbin(
@@ -281,7 +281,7 @@ mod panel_suffix_tests {
     #[test]
     fn a_chromosome_tag_is_kept() {
         assert_eq!(with_panel_suffix(Path::new("panel.chr22"), PANEL_EXT).to_str().unwrap(), "panel.chr22.srp2");
-        assert_eq!(with_panel_suffix(Path::new("/x/y/v3.chr1"), "bref3").to_str().unwrap(), "/x/y/v3.chr1.bref3");
+        assert_eq!(with_panel_suffix(Path::new("/x/y/panel.chr1"), "bref3").to_str().unwrap(), "/x/y/panel.chr1.bref3");
     }
     #[test]
     fn an_existing_suffix_is_not_doubled() {
@@ -292,7 +292,7 @@ mod panel_suffix_tests {
     #[test]
     fn a_bare_name_gets_the_suffix() {
         assert_eq!(with_panel_suffix(Path::new("panel"), PANEL_EXT).to_str().unwrap(), "panel.srp2");
-        assert_eq!(with_panel_suffix(Path::new("out/panel_v3"), PANEL_EXT).to_str().unwrap(), "out/panel_v3.srp2");
+        assert_eq!(with_panel_suffix(Path::new("out/panel_b38"), PANEL_EXT).to_str().unwrap(), "out/panel_b38.srp2");
     }
 }
 

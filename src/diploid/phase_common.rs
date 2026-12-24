@@ -577,9 +577,9 @@ const FEW_TARGETS: usize = 50;
 ///
 /// `auto_pbwt_depth` is a COHORT rule: it shrinks the depth as the number of
 /// individuals grows (9 - log10 N), and N counts the reference too, so one target
-/// against the 75,552-haplotype v3 panel got depth 4 -- the four nearest neighbours,
+/// against the 75,552-haplotype panel got depth 4 -- the four nearest neighbours,
 /// which on a panel that size are mostly copies of one another. Measured:
-///  - one chip sample at a time, v3 chr22 minus the 162 members of the 54 1000G
+///  - one chip sample at a time, 75,552-hap panel chr22 minus the 162 members of the 54 1000G
 ///    trio families, switch error against the parents (mean per trio): depth 4
 ///    3.818 %, 16 3.517 % (-0.30 pp, 95% CI [-0.46, -0.14]), 32 3.568 %; Beagle 5.4
 ///    3.692 %. Six consumer arrays vs their WGS phased three ways agree (16 best,

@@ -472,7 +472,7 @@ pub struct Args {
     /// Add a line to the header of every VCF/BCF result written (repeatable; the
     /// lines follow ##source once each, in the order given), e.g. to tag the output
     /// for a downstream loader that recognises the reference panel by a header line:
-    /// --header-line '##imputation_panel=v3.reference.bcf'. Each must be one
+    /// --header-line '##imputation_panel=panel.reference.bcf'. Each must be one
     /// ##key=value line. Refused before the run starts: ##fileformat, ##INFO,
     /// ##FORMAT, ##FILTER and ##contig (Selphi writes those itself), a ##source
     /// naming Selphi, a structured value (<key=value,...>) that VCF readers would

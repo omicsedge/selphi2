@@ -1672,7 +1672,7 @@ const UNMATCHED_MIN_SITES: usize = 200;
 /// Mean over chip sites of the posterior weight a haplotype's copying model puts on
 /// panel haplotypes OUTSIDE that site's match set, i.e. on the `p_err` emission. On an
 /// error-free target it is a small floor set by the panel and the target's ancestry
-/// (GIAB on the 75,552-hap v3 panel 0.0004, 1KG-801 on its 4,802-hap panel 0.0007);
+/// (GIAB on the 75,552-hap panel 0.0004, 1KG-801 on its 4,802-hap panel 0.0007);
 /// each genotyping error of the target adds to it (GIAB with 0.2 / 0.5 / 1% of genotypes
 /// flipped: 0.0010 / 0.0020 / 0.0035), so it measures the array's error rate. Only sites
 /// whose call is fully trusted count: at a no-call or a call entered with low confidence

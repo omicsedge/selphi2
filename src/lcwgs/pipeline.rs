@@ -1064,7 +1064,7 @@ fn run_lcwgs_bam_inner(
     // they are IMPUTED ONLY: the SNPs run exactly as without them and the indels
     // ride along as passengers the chain never reads (see
     // `iterate::ChunkPassengers`), so no SNP row can move (measured: SNP rows
-    // byte-identical on 12 of 12 samples, 1000 Genomes capture rig and v3), and
+    // byte-identical on 12 of 12 samples, 1000 Genomes capture rig and the 75,552-hap panel), and
     // each indel gets its copying posterior. On the 1000 Genomes capture rig (six
     // GIAB libraries, three seeds) they score above GLIMPSE2's indels (+0.361 pp,
     // 16/18; every MAF bin above by point estimate, the >= 5% and < 0.5% CIs span

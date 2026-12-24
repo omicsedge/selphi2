@@ -8,12 +8,12 @@
 //! uses `LCWGS_SPLIT_KMAX`, 5000, or 3000 on a biobank-size panel under `LCWGS_BIG_PANEL=rank`, see
 //! `super::big_panel`). The cut keeps the first `k_max` distinct IDs
 //! of `base ++ carriers`. When `kpbwt` exceeds `k_max` (the adaptive depth is
-//! 4,986 on the 75,552-haplotype v3 panel) the base alone fills the cut, so:
+//! 4,986 on the 75,552-haplotype panel) the base alone fills the cut, so:
 //! - no rare carrier enters the main pass, and
 //! - the base is cut in the order the selector emitted it. The `g2` order is
 //!   emitted index-sorted (GLIMPSE2 keeps a `std::set`), so the cut keeps the
-//!   base's LOWEST indices, which on v3 is the UK Biobank block the rank order
-//!   was meant to get away from.
+//!   base's LOWEST indices, the bias towards the panel's first samples that the rank
+//!   order was meant to avoid.
 //!
 //! Two knobs change that, both off by default (unset = the old cut exactly):
 //! - `LCWGS_KMAX_CUT=priority`: the selector emits its base in its own priority
@@ -322,7 +322,7 @@ mod tests {
             // The shared prefix of the two haplotypes covers the whole head.
             assert!(a.iter().zip(&b).take_while(|(x, y)| x == y).count() >= 2700);
         }
-        // Without a reserve no carrier enters (the v3 default's main pass).
+        // Without a reserve no carrier enters (the 75,552-hap default's main pass).
         let (a, _) = KmaxCut { priority: true, reserve: 0 }.cut_sample(&base, &base, car, n, 3000);
         assert!(a.iter().all(|h| in_base.contains(h)));
         // A reserve larger than the carriers holds back only what they use; carriers
@@ -383,7 +383,7 @@ mod tests {
             for n in [4478, 4796, 6332, 30_310] {
                 assert!(!cut.applies(base_bound(2000, n, None), Some(3000)), "{cut:?} {n}");
             }
-            // The SPLIT deep pass at k_max 5000 with the v3 depth: only a reserve applies.
+            // The SPLIT deep pass at k_max 5000 with the 75,552-hap panel's depth: only a reserve applies.
             assert_eq!(cut.applies(base_bound(4986, 75_552, None), Some(5000)), cut.reserve > 14);
             assert!(!cut.applies(base_bound(4986, 75_552, None), None));
         }
