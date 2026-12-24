@@ -177,7 +177,8 @@ fn plan_bytes(frags: usize, obs: usize) -> usize { 260 * obs + 12 * frags }
 
 /// Whether this run links read pairs: not turned off (`LCWGS_LINKAGE`), and neither with
 /// the scaffold forward-backward or the heuristic phaser, nor on a biobank-size
-/// panel (whose SPLIT passes were not measured with it).
+/// panel (six GIAB genomes at 0.6-2.3x, chr22, one seed: non-reference concordance
+/// +0.06 pp at MAF >= 5%, -0.70 below 0.5%, dosage R2 no higher overall).
 fn link_config(n_ref: usize, params: &LcwgsParams) -> Option<super::linkage::LinkConfig> {
     let cfg = super::linkage::LinkConfig::from_env(params.rare_maf)?;
     let off = if crate::config::present("LCWGS_SCAFFOLD") { Some("LCWGS_SCAFFOLD") }
@@ -375,7 +376,7 @@ fn impute_from_gl3(
     }
 
     let mut eff = params.clone();
-    let (mut modified, big_split) = apply_conditioning(&mut eff, srp.metadata.n_haps, super::big_panel::Explicit::from_env(), mean_conf);
+    let (mut modified, big_split) = apply_conditioning(&mut eff, &srp.sample_ids, srp.metadata.n_haps, super::big_panel::Explicit::from_env(), mean_conf);
     // Coverage-adaptive GL floor (LCWGS_ADAPT_MIN_GL, default OFF; honoured only when
     // LCWGS_MIN_GL is unset). At HIGH coverage the reads manufacture confident
     // false-HET GLs at rare hom-ref sites that the default 1e-10 floor can't catch
@@ -425,19 +426,17 @@ fn impute_from_gl3(
 }
 
 /// Conditioning depth and cap order by panel size (see `super::big_panel`): whether
-/// `eff` changed, and the biobank-size SPLIT parameters (`None` below the boundary or
-/// with `LCWGS_BIG_PANEL=0|order`). Depth: when `LCWGS_KPBWT` is unset, the adaptive
-/// `round(0.066 n_ref)` clamped to [2000, 5000] and below the panel size (= 2000 on
-/// panels of 2,001 haplotypes up to `BIG_PANEL_MIN_HAPS`). Order: unless
-/// `LCWGS_QUAL_TRUNC` is set (non-empty), the caller supplied a cap plan or
-/// `LCWGS_BIG_PANEL=0`, GLIMPSE2's rank order instead of haplotype-index order (the
-/// index order keeps only the block the panel lists first: on v3 the UK Biobank
-/// haplotypes), said loudly; below the boundary as part of the small-panel profile
-/// (also no rare-carrier augmentation, two chains of 20 iterations, 15 main; each of
-/// `LCWGS_N_ITER`, `LCWGS_N_MAIN` and `LCWGS_GIBBS_RESTARTS` set wins), which
-/// `LCWGS_SMALL_PANEL=old` turns off, and which needs soft likelihoods (the run's
-/// `mean_conf` below [`soft_gl_thr`]); with others a panel below the boundary is unchanged.
-fn apply_conditioning(eff: &mut LcwgsParams, n_ref: usize, explicit: super::big_panel::Explicit, mean_conf: f32)
+/// `eff` changed, and the biobank-size SPLIT parameters (`Some` only on such a panel
+/// under `LCWGS_BIG_PANEL=rank`, or with an order of the caller's). A biobank-size
+/// panel: the 2,000 haplotypes harvested most often (`score`, ties by a priority keyed
+/// by the panel's sample IDs), no rare-carrier augmentation, two chains of 20
+/// iterations (15 main). A smaller one with soft likelihoods (the run's `mean_conf`
+/// below [`soft_gl_thr`]): the small-panel profile, the same with GLIMPSE2's rank
+/// order; with others it is unchanged. `LCWGS_KPBWT`, `LCWGS_N_ITER`, `LCWGS_N_MAIN`
+/// and `LCWGS_GIBBS_RESTARTS` each win for their part. `LCWGS_QUAL_TRUNC` set
+/// (non-empty) or a cap plan of the caller's keeps the previous conditioning around
+/// that order: the adaptive depth, the augmentation, one chain.
+fn apply_conditioning(eff: &mut LcwgsParams, sample_ids: &[String], n_ref: usize, explicit: super::big_panel::Explicit, mean_conf: f32)
     -> (bool, Option<super::big_panel::BigSplit>) {
     use super::big_panel;
     let explicit = big_panel::Explicit { order: explicit.order || eff.cap.is_some(), ..explicit };
@@ -451,14 +450,23 @@ fn apply_conditioning(eff: &mut LcwgsParams, n_ref: usize, explicit: super::big_
         modified = true;
     }
     if let Some(order) = plan.order {
-        eff.cap = Some(super::faithful_select::CapPlan::rank_only(order));
+        use super::faithful_select::{cap_hash_seed, hap_priority, CapPlan};
+        eff.cap = Some(if order.needs_priority() {
+            CapPlan { order, priority: hap_priority(sample_ids, n_ref, cap_hash_seed()).into(), rank_frac: 0.0 }
+        } else { CapPlan::rank_only(order) });
         modified = true;
     }
-    if plan.small {
-        eff.small_profile = true;
+    if plan.two_chains {
+        eff.two_chains = true;
         // Unset or unparsable (as `LcwgsParams::default` reads them): the profile's schedule.
         if crate::config::usize_opt("LCWGS_N_ITER").is_none() { eff.n_iterations = 20; }
         if crate::config::usize_opt("LCWGS_N_MAIN").is_none() { eff.n_main_iterations = 15; }
+        if big_panel::is_big(n_ref) {
+            crate::selphi_step!("{}", crate::log::yellow(&format!(
+                "lcWGS big panel ({} haplotypes >= {}): conditioning on the {} haplotypes matched most often, no rare-carrier augmentation, {} Gibbs chain(s) of {} iterations ({} main) averaged; LCWGS_BIG_PANEL=rank restores the previous conditioning",
+                n_ref, big_panel::BIG_PANEL_MIN_HAPS, eff.kpbwt, super::iterate::gibbs_chains(eff), eff.n_iterations, eff.n_main_iterations)));
+            return (modified, plan.split);
+        }
         crate::selphi_step!("{}", crate::log::yellow(&format!(
             "lcWGS panel of {} haplotypes (< {}): conditioning capped in GLIMPSE2 rank order (g2) at kpbwt {}, no rare-carrier augmentation, {} Gibbs chain(s) of {} iterations ({} main) averaged; LCWGS_SMALL_PANEL=old restores the previous conditioning",
             n_ref, big_panel::BIG_PANEL_MIN_HAPS, eff.kpbwt, super::iterate::gibbs_chains(eff), eff.n_iterations, eff.n_main_iterations)));
@@ -1746,7 +1754,7 @@ fn run_chunked_gibbs(
     let link_bytes = |c: usize, chains: usize| link_cost[c].0 + chains * link_cost[c].1;
     let chunk_concurrent: Vec<bool> = chunk_sites.iter().enumerate().map(|(c, &sites)| concurrent
         && memory.as_ref().is_some_and(|m| m.admits_chunk(chunk_state_bytes_chains(sites, n_ref, n_samples, 2) + link_bytes(c, 2)))).collect();
-    // A single sample's Gibbs chains (two under the small-panel profile) run at the
+    // A single sample's Gibbs chains (two under `two_chains`) run at the
     // same time, up to one per worker, charged as that many chains (else one after
     // the other): one sample leaves workers idle, and two chains one after the other
     // would double its wall time. Same output either way (`iterate::run_gibbs_ensemble_inner`).
@@ -2140,32 +2148,30 @@ mod tests {
         }
     }
 
-    /// The panel-size gate: 1000 Genomes-size panels take the small-panel profile
-    /// (rank order, no rare-carrier augmentation, two chains of 20/15) with soft
-    /// likelihoods, and keep their previous parameters with confident ones,
-    /// `LCWGS_SMALL_PANEL=old`, an explicit LCWGS_QUAL_TRUNC or `LCWGS_BIG_PANEL=0`; a biobank-size panel gets the GLIMPSE2 rank order
-    /// at the adaptive depth; an explicit LCWGS_KPBWT keeps its depth, an explicit
-    /// LCWGS_QUAL_TRUNC or a supplied cap plan keeps its order; `LCWGS_BIG_PANEL=0`
-    /// restores the index order. The biobank-size SPLIT parameters come with the
-    /// panel size, whatever the order (`order` and `0` drop them).
+    /// The panel-size gate: with soft likelihoods a 1000 Genomes-size panel takes the
+    /// small-panel profile, and as before without them or with `LCWGS_SMALL_PANEL=old`,
+    /// an explicit order or `LCWGS_BIG_PANEL=0`; a biobank-size panel takes the score
+    /// order at depth 2000 in two chains whatever its likelihoods, `rank`, `order` and
+    /// `0` restore the earlier conditionings, and an explicit depth, order or cap plan is kept.
     #[test]
     fn conditioning_by_panel_size() {
         use super::super::big_panel::{Explicit, BIG_PANEL_MIN_HAPS, BIG_PANEL_SPLIT};
         use super::super::faithful_select::{CapOrder, CapPlan, hap_priority};
         use super::super::iterate::{chain_seed, gibbs_chains, rare_carrier};
         let none = Explicit::default();
+        let ids: Vec<String> = Vec::new();
         let base = || LcwgsParams { kpbwt: 2000, ..Default::default() };
         let env = |k: &str| crate::config::usize_opt(k).is_some();
         // A coverage proxy below the gate (LCWGS_SPLIT_GL_THR unset: 0.84; true 2x reads 0.73).
         const SOFT: f32 = 0.5;
         for n in [1500, 4478, 4796, 6332, BIG_PANEL_MIN_HAPS - 1] {
             let mut eff = base();
-            let (changed, split) = apply_conditioning(&mut eff, n, none, SOFT);
+            let (changed, split) = apply_conditioning(&mut eff, &ids, n, none, SOFT);
             assert!(changed, "{n}");
             assert_eq!(split, None, "{n}");
             assert_eq!(eff.cap.as_ref().map(|c| c.order), Some(CapOrder::G2), "{n}");
             assert_eq!(eff.kpbwt, if n == 1500 { 1499 } else { 2000 });
-            assert!(eff.small_profile && !rare_carrier(&eff), "{n}");
+            assert!(eff.two_chains && !rare_carrier(&eff), "{n}");
             if !env("LCWGS_N_ITER") { assert_eq!(eff.n_iterations, 20); }
             if !env("LCWGS_N_MAIN") { assert_eq!(eff.n_main_iterations, 15); }
             if !env("LCWGS_GIBBS_RESTARTS") { assert_eq!(gibbs_chains(&eff), 2); }
@@ -2177,9 +2183,9 @@ mod tests {
             for (off, conf) in [(Explicit { small_off: true, ..none }, SOFT), (Explicit { order: true, ..none }, SOFT),
                                 (Explicit { gate_off: true, ..none }, SOFT), (none, 0.95)] {
                 let mut eff = base();
-                let (changed, split) = apply_conditioning(&mut eff, n, off, conf);
+                let (changed, split) = apply_conditioning(&mut eff, &ids, n, off, conf);
                 assert_eq!((changed, split), (n == 1500, None), "{n}"); // a 1,500-hap panel caps below its size, as before
-                assert!(eff.cap.is_none() && !eff.small_profile, "{n}");
+                assert!(eff.cap.is_none() && !eff.two_chains, "{n}");
                 assert_eq!((eff.n_iterations, eff.n_main_iterations), (base().n_iterations, base().n_main_iterations));
                 assert_eq!(rare_carrier(&eff), !crate::config::present("LCWGS_NO_RARE_CARRIER"));
                 assert_eq!(deep_pass_repeats_main(None, &eff), !rare_carrier(&eff));
@@ -2187,36 +2193,55 @@ mod tests {
                 assert_eq!(chain_seed(&eff, 1), eff.seed + 1);
             }
         }
+        // A biobank-size panel: the score order at depth 2000 with the panel's priority, and
+        // the same schedule, whatever the likelihoods; LCWGS_BIG_PANEL=rank = rc8's.
         for (n, k) in [(BIG_PANEL_MIN_HAPS, 2001), (75_552, 4986), (171_054, 5000)] {
+            for conf in [SOFT, 0.95] {
+                let mut eff = base();
+                assert_eq!(apply_conditioning(&mut eff, &ids, n, none, conf), (true, None), "{n}");
+                assert_eq!(eff.cap.as_ref().map(|c| (c.order, c.priority.len())), Some((CapOrder::Score, n)));
+                assert!(eff.kpbwt == 2000 && eff.two_chains && !rare_carrier(&eff));
+                if !env("LCWGS_N_ITER") { assert_eq!(eff.n_iterations, 20); }
+                if !env("LCWGS_N_MAIN") { assert_eq!(eff.n_main_iterations, 15); }
+                if !env("LCWGS_GIBBS_RESTARTS") { assert_eq!(gibbs_chains(&eff), 2); }
+                assert_eq!(chain_seed(&eff, 1), eff.seed + 1000);
+            }
             let mut eff = base();
-            assert_eq!(apply_conditioning(&mut eff, n, none, SOFT), (true, Some(BIG_PANEL_SPLIT)), "{n}");
-            assert_eq!(eff.kpbwt, k);
-            assert_eq!(eff.cap.as_ref().map(|c| c.order), Some(CapOrder::G2));
-            assert!(!eff.small_profile);
+            assert_eq!(apply_conditioning(&mut eff, &ids, n, Explicit { rank: true, ..none }, SOFT), (true, Some(BIG_PANEL_SPLIT)), "{n}");
+            assert_eq!((eff.kpbwt, eff.cap.as_ref().map(|c| c.order)), (k, Some(CapOrder::G2)));
+            assert!(!eff.two_chains);
             assert_eq!((eff.n_iterations, eff.n_main_iterations), (base().n_iterations, base().n_main_iterations));
         }
         let mut eff = base();
-        assert_eq!(apply_conditioning(&mut eff, 75_552, Explicit { gate_off: true, ..none }, SOFT), (true, None));
+        assert_eq!(apply_conditioning(&mut eff, &ids, 75_552, Explicit { gate_off: true, ..none }, SOFT), (true, None));
         assert_eq!((eff.kpbwt, eff.cap.is_none()), (4986, true));
-        // LCWGS_KPBWT=2000 (already parsed into kpbwt): kept, order g2.
+        // LCWGS_KPBWT set (already parsed into kpbwt): kept, the rest as unset; above 3000 the
+        // SPLIT's second pass would repeat the first, so none runs.
+        for k in [1200, 4000] {
+            let mut eff = LcwgsParams { kpbwt: k, ..Default::default() };
+            assert_eq!(apply_conditioning(&mut eff, &ids, 75_552, Explicit { kpbwt: true, ..none }, SOFT), (true, None));
+            assert_eq!((eff.kpbwt, eff.cap.as_ref().map(|c| c.order)), (k, Some(CapOrder::Score)));
+            assert!(deep_pass_repeats_main(None, &eff));
+        }
+        // The priority is keyed by the panel's sample IDs.
+        let panel_ids: Vec<String> = (0..75_552 / 2).map(|s| format!("s{s}")).collect();
         let mut eff = base();
-        assert_eq!(apply_conditioning(&mut eff, 75_552, Explicit { kpbwt: true, ..none }, SOFT), (true, Some(BIG_PANEL_SPLIT)));
-        assert_eq!(eff.kpbwt, 2000);
-        assert_eq!(eff.cap.as_ref().map(|c| c.order), Some(CapOrder::G2));
+        apply_conditioning(&mut eff, &panel_ids, 75_552, none, SOFT);
+        assert_eq!(eff.cap.unwrap().priority[..], hap_priority(&panel_ids, 75_552, super::super::faithful_select::cap_hash_seed())[..]);
         // LCWGS_QUAL_TRUNC set: the selector reads it; the depth is adaptive as before.
         let mut eff = base();
-        assert_eq!(apply_conditioning(&mut eff, 75_552, Explicit { order: true, ..none }, SOFT), (true, Some(BIG_PANEL_SPLIT)));
+        assert_eq!(apply_conditioning(&mut eff, &ids, 75_552, Explicit { order: true, ..none }, SOFT), (true, Some(BIG_PANEL_SPLIT)));
         assert_eq!((eff.kpbwt, eff.cap.is_none()), (4986, true));
         // A cap plan the caller supplied is kept.
         let ids: Vec<String> = (0..10).map(|s| format!("s{s}")).collect();
         let supplied = CapPlan { order: CapOrder::Hash, priority: hap_priority(&ids, 20, 7).into(), rank_frac: 0.5 };
         let mut eff = LcwgsParams { kpbwt: 2000, cap: Some(supplied.clone()), ..Default::default() };
-        assert_eq!(apply_conditioning(&mut eff, 75_552, none, SOFT).1, Some(BIG_PANEL_SPLIT));
+        assert_eq!(apply_conditioning(&mut eff, &ids, 75_552, none, SOFT).1, Some(BIG_PANEL_SPLIT));
         let kept = eff.cap.as_ref().unwrap();
         assert_eq!((kept.order, &kept.priority[..]), (CapOrder::Hash, &supplied.priority[..]));
         // LCWGS_BIG_PANEL=order: the rank order, the old split.
         let mut eff = base();
-        assert_eq!(apply_conditioning(&mut eff, 75_552, Explicit { split_off: true, ..none }, SOFT), (true, None));
+        assert_eq!(apply_conditioning(&mut eff, &ids, 75_552, Explicit { split_off: true, ..none }, SOFT), (true, None));
         assert_eq!((eff.kpbwt, eff.cap.as_ref().map(|c| c.order)), (4986, Some(CapOrder::G2)));
     }
 
