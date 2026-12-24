@@ -122,7 +122,7 @@ pub struct LcwgsParams {
     pub novel_emission: f32,
     /// RNG seed for Gibbs initialization (GLIMPSE2 default 15052011). A single
     /// deterministic chain uses this value; with several chains (`LCWGS_GIBBS_RESTARTS`,
-    /// or the small-panel profile's two) chain `i` runs at `iterate::chain_seed`
+    /// or `two_chains`) chain `i` runs at `iterate::chain_seed`
     /// and their dosages are averaged, marginalising chain stochasticity like the
     /// genotype path's `--phase-ensemble`.
     pub seed: u64,
@@ -135,16 +135,15 @@ pub struct LcwgsParams {
     pub build: Option<crate::contig::Build>,
     /// The run's conditioning cap order, set once per run in
     /// `pipeline::impute_from_gl3`: a panel-order-independent cap
-    /// (`LCWGS_QUAL_TRUNC=hash|hybrid`, with the panel priority keyed by sample ID)
-    /// or, on a biobank-size panel with `LCWGS_QUAL_TRUNC` unset, the GLIMPSE2 rank
-    /// order (`big_panel`). `None` = the selector reads `LCWGS_QUAL_TRUNC` (index
+    /// (`LCWGS_QUAL_TRUNC=hash|hybrid|score`, with the panel priority keyed by sample ID)
+    /// or, with `LCWGS_QUAL_TRUNC` unset, the panel size's own order (`big_panel`:
+    /// `score` on a biobank-size panel, `g2` under the small-panel profile). `None` = the selector reads `LCWGS_QUAL_TRUNC` (index
     /// order by default).
     pub cap: Option<faithful_select::CapPlan>,
-    /// The small-panel profile (`big_panel`), set once per run in
-    /// `pipeline::impute_from_gl3` on a panel below `big_panel::BIG_PANEL_MIN_HAPS`
-    /// with soft likelihoods: no rare-carrier augmentation and two Gibbs chains (the
-    /// rank-order cap and the 20/15 schedule are set in `cap` and the iteration counts).
-    pub small_profile: bool,
+    /// Set once per run in `pipeline::impute_from_gl3` (`big_panel`) on a biobank-size
+    /// panel, and on a smaller one with soft likelihoods (the small-panel profile): no rare-carrier augmentation and two Gibbs chains (the
+    /// cap order and the 20/15 schedule are set in `cap` and the iteration counts).
+    pub two_chains: bool,
 }
 
 impl LcwgsParams {
@@ -251,7 +250,7 @@ impl Default for LcwgsParams {
             chrx_par: true,
             build: None,
             cap: None,
-            small_profile: false,
+            two_chains: false,
         }
     }
 }

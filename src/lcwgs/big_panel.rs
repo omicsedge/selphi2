@@ -1,55 +1,54 @@
-//! Conditioning by panel size (lcWGS): the cap order and the SPLIT deep pass.
+//! Conditioning by panel size (lcWGS): which panel haplotypes each sample copies
+//! from, and how many Gibbs chains average them.
 //!
-//! Each sample's conditioning set is its PBWT layer union capped at `kpbwt`. The
-//! shipped cap keeps the union members with the LOWEST haplotype index, and the
-//! union always exceeds the cap, so the set is whatever block the panel lists
-//! first. On the 1000 Genomes-size panels measured (4,796 and 6,332 haplotypes)
-//! that block is a multi-population subset and every other cap measured alone (with
-//! the rare-carrier augmentation) either ties it or loses a MAF bin; the small-panel
-//! profile below changes the cap together with the augmentation and the chain count.
-//! On the 75,552-haplotype v3 panel it is the UK Biobank block (34,582
-//! samples listed first): no sample conditions on anything else, and the Han Chinese
-//! GIAB samples are ~20 pp of non-reference concordance below GLIMPSE2 at MAF < 0.5%.
+//! Each sample's conditioning set is the union of its PBWT rank layers over the chunk,
+//! capped at `kpbwt`. On the panels measured the union exceeds the cap, so the order
+//! that caps it decides the set.
 //!
-//! A biobank-size panel therefore caps the union in GLIMPSE2's rank order (`g2`, the
-//! PBWT rank layers ascending) instead, at the same depth (`LCWGS_KPBWT`, else the
-//! adaptive `round(0.066 n_ref)`, 4,986 on v3). On v3 (six GIAB capture libraries,
-//! chr22) no sample is below the index order in any MAF bin beyond seed noise
-//! (non-reference concordance 97.81 -> 98.59%; three seeds on the European samples:
-//! smallest seed mean -0.079 pp, HG003 0.5-5%, sign flipping by seed): 0.5-5% +1.10 pp,
-//! < 0.5% +10.9 pp. At that depth the main pass's `LCWGS_KMAX` cut (3000) keeps no rare
-//! carrier and, the `g2` set being emitted index-sorted, its lowest indices, so the
-//! rank order alone stays 0.75 pp below GLIMPSE2 at MAF 0.5-5% (0 of 18 sample-seed
-//! pairs higher).
+//! **A biobank-size panel** (>= [`BIG_PANEL_MIN_HAPS`] haplotypes) keeps the 2,000
+//! members harvested most often ([`CapOrder::Score`]; ties by a priority keyed
+//! by the panel's sample IDs, `faithful_select::hap_priority`), without the
+//! rare-carrier augmentation, in two Gibbs chains of 20 iterations (15 main; seeds 1000
+//! apart, dosages averaged), at every coverage. The previous default took the first
+//! 4,986 in GLIMPSE2's rank order, emitted by index, and `LCWGS_KMAX` (3000) then kept
+//! the lowest indices: what was left depended on the order the panel lists its samples
+//! in (Han Chinese HG005-HG007 96.7% non-reference concordance on one panel, 97.8%
+//! on the same panel reversed) and no rare carrier fitted. The cap by count reads no
+//! index (except to break ties on a panel without one distinct ID per sample), so a
+//! panel in another order gives the same result up to seed noise (three seeds: 98.51 and
+//! 98.48% over HG003-HG006), not the same bits: the PBWT itself starts in panel order.
+//! `LCWGS_CHRWIDE_PBWT` selects once, before there is anything to count, and is
+//! not capped by it.
 //!
-//! The SPLIT deep pass, which the coverage gate engages at soft likelihoods when
-//! `kpbwt` > 3000 (`pipeline::resolve_split`), therefore gets its own parameters on a
-//! biobank-size panel ([`BIG_PANEL_SPLIT`]): depth 2000 and `k_max` 3000, so the
-//! pass is the computation of a whole `LCWGS_KPBWT=2000` run (2,000 rank-ordered
-//! haplotypes plus up to 1,000 rare carriers), and it owns the sites of panel MAF
-//! 0.5-10% instead of 5-10%. Sites at or above 10% and below 0.5% keep the main
-//! pass, whose carrier-free lowest-index head is what the European samples' common
-//! SNPs and rare SNPs measured best with. On v3, three seeds on all six libraries
-//! (18 sample-seed pairs): +0.061 pp non-reference concordance over the rank order
-//! alone (95% CI [+0.015, +0.107], 18 of 18 higher), 0.5-5% +0.889 [+0.134, +1.644]
-//! (17 of 17 non-tied), >= 5% +0.003, < 0.5% and >= 10% identical by construction,
-//! heterozygote precision -0.011 [-0.028, +0.006]; against GLIMPSE2 +0.318
-//! [+0.209, +0.428] (18 of 18), 0.5-5% +0.136 [-0.245, +0.517]. The band edges were
-//! chosen on those six samples. Indels -0.028 [-0.100, +0.045] against the rank order
-//! alone (0.5-5% -0.579 [-1.441, +0.283], 3 of 15 non-tied pairs higher). Whole runs
-//! cost less than with the old deep pass (chr22, 4 threads, measured alone: 2,796
-//! against 3,031 CPU-s, peak 9.08 against 9.55 GiB). `LCWGS_SPLIT_BAND`,
-//! `LCWGS_SPLIT_KMAX` and `LCWGS_SPLIT_KPBWT` each override their part;
-//! `LCWGS_SPLIT_MAF` (manual band) keeps its own defaults (`k_max` 5000, the run's depth).
+//! Measured on a 75,552-haplotype panel (chr22, true reads, SNP non-reference
+//! concordance): HG002-HG004 at 0.6 / 1.3 / 2.3 / 4x 99.21 / 99.31 / 99.41 / 99.50%
+//! (previous default 99.09 / 99.19 / 99.36 / 99.44, GLIMPSE2 99.07 / 99.10 / 99.27
+//! / 99.33), HG005-HG007 96.43 / 97.70 / 98.45 / 98.90% (94.81 / 96.70 / 97.61 / 98.31;
+//! 95.94 / 97.46 / 98.14 / 98.65). Twenty 1000 Genomes samples the design was not chosen
+//! on, on the panel without 1000 Genomes, against GLIMPSE2 on the same panel (mean
+//! difference, SE over samples): 1x +0.054 pp (0.024), dosage R2 +0.0006 (19 of 20
+//! samples); 4x +0.015 (0.015), R2 +0.0008 (20 of 20), a sixth fewer false non-reference
+//! calls; at 4x and panel MAF 0.1-5% it makes fewer non-reference calls, wrong ones and
+//! right ones (0.1-0.5% -0.62 pp concordance, false calls 3.5 against 5.2%, R2 +0.005).
+//! chr20, five of the GIAB samples at 1.3x and 4x: above GLIMPSE2 in 10 of 10 runs, SNPs
+//! and indels. Half the CPU of the previous default at 1x, 16% less at 4x.
 //!
-//! `LCWGS_QUAL_TRUNC` set explicitly wins for the order. `LCWGS_BIG_PANEL=order`
-//! keeps the rank order and restores the old SPLIT (5-10%, `k_max` 5000, the run's
-//! depth); `LCWGS_BIG_PANEL=0` restores the index order and the old SPLIT on every panel.
+//! `LCWGS_BIG_PANEL=rank` restores that previous default (2.0.0-rc8, same output): the
+//! rank order at the adaptive depth (`LCWGS_KPBWT`, else `round(0.066 n_ref)`), the
+//! augmentation, one chain of 30 iterations and, at soft likelihoods and a depth above
+//! 3,000 (45,463 haplotypes by the adaptive rule), a SPLIT deep pass of its own
+//! ([`BIG_PANEL_SPLIT`]: depth 2000, `k_max` 3000) for the sites of panel MAF 0.5-10%.
+//! `order` is `rank` with the older SPLIT (5-10%, `k_max` 5000, the run's depth); `0` the
+//! index order with that SPLIT, on every panel. An explicit `LCWGS_QUAL_TRUNC` (`score`
+//! included) or a supplied cap plan replaces the order of `rank`, `order` or `0`, and
+//! alone is `rank` with that order: only when both knobs are unset is the default taken
+//! as a whole. `LCWGS_KPBWT`, `LCWGS_N_ITER`, `LCWGS_N_MAIN` and `LCWGS_GIBBS_RESTARTS`
+//! each override their part.
 //!
-//! A panel below the boundary (1000 Genomes size) takes the small-panel profile
-//! instead when its likelihoods are soft (the coverage gate of the SPLIT: mean
+//! **A smaller panel** (1000 Genomes size) takes the small-panel profile when its
+//! likelihoods are soft (the coverage gate of the SPLIT: mean
 //! normalised GL peakedness below `LCWGS_SPLIT_GL_THR`, 0.84; true 2x reads 0.73, 4x
-//! 0.88-0.89) ([`Conditioning::small`], `LcwgsParams::small_profile`): the rank-order
+//! 0.88-0.89) (`LcwgsParams::two_chains`): the rank-order
 //! cap at depth 2000, no rare-carrier augmentation, and two Gibbs chains of 20
 //! iterations (15 main; seeds 1000 apart, dosages averaged) in place of one of 30
 //! (25 main). The index order's base there is the first 1,000 samples of the panel
@@ -87,7 +86,10 @@ use super::faithful_select::CapOrder;
 pub const BIG_PANEL_MIN_HAPS: usize = 30_311;
 
 /// The cap order a biobank-size panel gets when `LCWGS_QUAL_TRUNC` is unset.
-pub const BIG_PANEL_ORDER: CapOrder = CapOrder::G2;
+pub const BIG_PANEL_ORDER: CapOrder = CapOrder::Score;
+
+/// Its depth when `LCWGS_KPBWT` is unset.
+pub const BIG_PANEL_KPBWT: usize = 2000;
 
 /// The cap order of the small-panel profile (a panel below the boundary).
 pub const SMALL_PANEL_ORDER: CapOrder = CapOrder::G2;
@@ -120,8 +122,11 @@ pub struct Explicit {
     /// `LCWGS_BIG_PANEL` is `0`/`off`/`false`/`no`/`n`: the index order (and the old
     /// SPLIT) on every panel.
     pub gate_off: bool,
-    /// `LCWGS_BIG_PANEL=order`: the big-panel cap order, with the old SPLIT.
+    /// `LCWGS_BIG_PANEL=order`: GLIMPSE2's rank order, with the old SPLIT.
     pub split_off: bool,
+    /// `LCWGS_BIG_PANEL=rank`: the 2.0.0-rc8 conditioning (GLIMPSE2's rank order at the
+    /// adaptive depth with [`BIG_PANEL_SPLIT`], rare carriers, one chain).
+    pub rank: bool,
     /// `LCWGS_SMALL_PANEL=old`: a panel below the boundary keeps the previous conditioning.
     pub small_off: bool,
 }
@@ -135,6 +140,7 @@ impl Explicit {
             gate_off: crate::config::raw("LCWGS_BIG_PANEL")
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "n")),
             split_off: crate::config::raw("LCWGS_BIG_PANEL").is_some_and(|v| v.trim().eq_ignore_ascii_case("order")),
+            rank: crate::config::raw("LCWGS_BIG_PANEL").is_some_and(|v| v.trim().eq_ignore_ascii_case("rank")),
             small_off: crate::config::raw("LCWGS_SMALL_PANEL").is_some_and(|v| v.trim().eq_ignore_ascii_case("old")),
         }
     }
@@ -152,9 +158,9 @@ pub struct Conditioning {
     /// The SPLIT deep pass's parameters when the split engages (`None`: the old
     /// SPLIT, band 5-10%, `k_max` 5000, the run's depth). Independent of the order.
     pub split: Option<BigSplit>,
-    /// The small-panel profile: [`SMALL_PANEL_ORDER`], no rare-carrier
-    /// augmentation, two Gibbs chains of 20 iterations (see the module doc).
-    pub small: bool,
+    /// No rare-carrier augmentation and two Gibbs chains of 20 iterations: the
+    /// small-panel profile and a biobank-size panel (see the module doc).
+    pub two_chains: bool,
 }
 
 /// The adaptive depth: `round(0.066 n_ref)` clamped to [2000, 5000] and below the
@@ -174,11 +180,16 @@ pub fn resolve(n_ref: usize, explicit: Explicit, soft: bool) -> Conditioning {
     // The panel's own cap order, unless one is given or `LCWGS_BIG_PANEL=0`.
     let own_order = !explicit.order && !explicit.gate_off;
     let small = !big && own_order && !explicit.small_off && soft;
+    let score = big && own_order && !explicit.split_off && !explicit.rank;
     Conditioning {
-        kpbwt: (!explicit.kpbwt).then(|| adaptive_kpbwt(n_ref)),
-        order: if big { own_order.then_some(BIG_PANEL_ORDER) } else { small.then_some(SMALL_PANEL_ORDER) },
-        split: (big && !explicit.gate_off && !explicit.split_off).then_some(BIG_PANEL_SPLIT),
-        small,
+        kpbwt: (!explicit.kpbwt).then(|| if score { BIG_PANEL_KPBWT } else { adaptive_kpbwt(n_ref) }),
+        order: match (score, big) {
+            (true, _) => Some(BIG_PANEL_ORDER),
+            (_, true) => own_order.then_some(CapOrder::G2),
+            _ => small.then_some(SMALL_PANEL_ORDER),
+        },
+        split: (big && !score && !explicit.gate_off && !explicit.split_off).then_some(BIG_PANEL_SPLIT),
+        two_chains: small || score,
     }
 }
 
@@ -186,7 +197,7 @@ pub fn resolve(n_ref: usize, explicit: Explicit, soft: bool) -> Conditioning {
 mod tests {
     use super::*;
 
-    const NONE: Explicit = Explicit { kpbwt: false, order: false, gate_off: false, split_off: false, small_off: false };
+    const NONE: Explicit = Explicit { kpbwt: false, order: false, gate_off: false, split_off: false, rank: false, small_off: false };
     const SPLIT: Option<BigSplit> = Some(BIG_PANEL_SPLIT);
 
     #[test]
@@ -208,8 +219,8 @@ mod tests {
     fn small_panels_take_the_small_panel_profile() {
         // 1000 Genomes-size panels: depth 2000, the profile with its rank order; an explicit
         // order, LCWGS_BIG_PANEL=0 or LCWGS_SMALL_PANEL=old keep the selector's own order.
-        let small = Conditioning { kpbwt: Some(2000), order: Some(SMALL_PANEL_ORDER), split: None, small: true };
-        let old = Conditioning { order: None, small: false, ..small };
+        let small = Conditioning { kpbwt: Some(2000), order: Some(SMALL_PANEL_ORDER), split: None, two_chains: true };
+        let old = Conditioning { order: None, two_chains: false, ..small };
         for n in [4478, 4796, 6332, BIG_PANEL_MIN_HAPS - 1] {
             assert_eq!(resolve(n, NONE, true), small, "{n}");
             assert_eq!(resolve(n, Explicit { kpbwt: true, ..NONE }, true), Conditioning { kpbwt: None, ..small });
@@ -222,24 +233,35 @@ mod tests {
         assert_eq!(resolve(75_552, Explicit { small_off: true, ..NONE }, true), resolve(75_552, NONE, true));
         // Confident likelihoods keep the selector's own order on a small panel; a big panel's
         // conditioning does not depend on them.
-        assert_eq!(resolve(6332, NONE, false), Conditioning { kpbwt: Some(2000), order: None, split: None, small: false });
+        assert_eq!(resolve(6332, NONE, false), Conditioning { kpbwt: Some(2000), order: None, split: None, two_chains: false });
         assert_eq!(resolve(75_552, NONE, false), resolve(75_552, NONE, true));
     }
 
+    const SCORE: Conditioning = Conditioning { kpbwt: Some(2000), order: Some(CapOrder::Score), split: None, two_chains: true };
+
     #[test]
-    fn big_panels_get_rank_order_at_the_adaptive_depth() {
-        assert_eq!(resolve(BIG_PANEL_MIN_HAPS, NONE, true), Conditioning { kpbwt: Some(2001), order: Some(CapOrder::G2), split: SPLIT, small: false });
-        assert_eq!(resolve(75_552, NONE, true), Conditioning { kpbwt: Some(4986), order: Some(CapOrder::G2), split: SPLIT, small: false });
-        assert_eq!(resolve(171_054, NONE, true), Conditioning { kpbwt: Some(5000), order: Some(CapOrder::G2), split: SPLIT, small: false });
+    fn big_panels_get_the_score_order_at_depth_2000() {
+        for n in [BIG_PANEL_MIN_HAPS, 75_552, 171_054] {
+            for soft in [true, false] { assert_eq!(resolve(n, NONE, soft), SCORE, "{n}"); }
+        }
+    }
+
+    #[test]
+    fn rank_restores_the_rc8_conditioning() {
+        let rank = Explicit { rank: true, ..NONE };
+        for (n, k) in [(BIG_PANEL_MIN_HAPS, 2001), (75_552, 4986), (171_054, 5000)] {
+            assert_eq!(resolve(n, rank, true), Conditioning { kpbwt: Some(k), order: Some(CapOrder::G2), split: SPLIT, two_chains: false });
+        }
+        assert_eq!(resolve(6332, rank, true), resolve(6332, NONE, true));
     }
 
     #[test]
     fn explicit_knobs_win_part_by_part() {
         let n = 75_552;
-        assert_eq!(resolve(n, Explicit { kpbwt: true, ..NONE }, true), Conditioning { kpbwt: None, order: Some(CapOrder::G2), split: SPLIT, small: false });
+        assert_eq!(resolve(n, Explicit { kpbwt: true, ..NONE }, true), Conditioning { kpbwt: None, ..SCORE });
         // An explicit order (or a supplied plan) takes the order only: the split is the panel's.
-        assert_eq!(resolve(n, Explicit { order: true, ..NONE }, true), Conditioning { kpbwt: Some(4986), order: None, split: SPLIT, small: false });
-        assert_eq!(resolve(n, Explicit { kpbwt: true, order: true, ..NONE }, true), Conditioning { kpbwt: None, order: None, split: SPLIT, small: false });
+        assert_eq!(resolve(n, Explicit { order: true, ..NONE }, true), Conditioning { kpbwt: Some(4986), order: None, split: SPLIT, two_chains: false });
+        assert_eq!(resolve(n, Explicit { kpbwt: true, order: true, ..NONE }, true), Conditioning { kpbwt: None, order: None, split: SPLIT, two_chains: false });
     }
 
     #[test]
@@ -248,14 +270,14 @@ mod tests {
         assert_eq!(BIG_PANEL_SPLIT, BigSplit { band: (0.005, 0.10), kmax: 3000, kpbwt: 2000 });
         // `order` keeps the rank order and the old split; 0/off restores both.
         assert_eq!(resolve(75_552, Explicit { split_off: true, ..NONE }, true),
-            Conditioning { kpbwt: Some(4986), order: Some(CapOrder::G2), split: None, small: false });
+            Conditioning { kpbwt: Some(4986), order: Some(CapOrder::G2), split: None, two_chains: false });
         assert_eq!(resolve(75_552, Explicit { gate_off: true, split_off: true, ..NONE }, true),
-            Conditioning { kpbwt: Some(4986), order: None, split: None, small: false });
+            Conditioning { kpbwt: Some(4986), order: None, split: None, two_chains: false });
     }
 
     #[test]
     fn gate_off_restores_the_index_order() {
-        assert_eq!(resolve(75_552, Explicit { gate_off: true, ..NONE }, true), Conditioning { kpbwt: Some(4986), order: None, split: None, small: false });
-        assert_eq!(resolve(75_552, Explicit { gate_off: true, kpbwt: true, ..NONE }, true), Conditioning { kpbwt: None, order: None, split: None, small: false });
+        assert_eq!(resolve(75_552, Explicit { gate_off: true, ..NONE }, true), Conditioning { kpbwt: Some(4986), order: None, split: None, two_chains: false });
+        assert_eq!(resolve(75_552, Explicit { gate_off: true, kpbwt: true, ..NONE }, true), Conditioning { kpbwt: None, order: None, split: None, two_chains: false });
     }
 }

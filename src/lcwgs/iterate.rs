@@ -11,9 +11,9 @@
 //! ("burn-in") refine the conditioning set without contributing to the saved
 //! dosages. Averaging over 25 main iterations matters for rare carriers; a
 //! longer burn-in (50/25) was slower and no more accurate on real-depth data.
-//! Under the small-panel profile (a panel below `big_panel::BIG_PANEL_MIN_HAPS`
-//! with soft likelihoods) two chains of 20 (15 main) run instead and their
-//! dosages are averaged.
+//! On a biobank-size panel, and on a smaller one with soft likelihoods
+//! (`big_panel`), two chains of 20 (15 main) run instead and their dosages are
+//! averaged.
 //!
 //! # Why iterate
 //!
@@ -1772,7 +1772,7 @@ fn write_back_rephased(hap_alleles: &mut [u8], n_samples: usize, n_target_haps: 
 
 /// Several Gibbs chains averaged. Runs [`gibbs_chains`] independent Gibbs chains
 /// (chain `i` at [`chain_seed`]) and averages their per-(variant×sample) dosages
-/// and genotype posteriors. With one chain (the default on a biobank-size panel)
+/// and genotype posteriors. With one chain
 /// this is `run_gibbs` verbatim (byte-identical). Several chains marginalise the
 /// chain's RNG/phase stochasticity in dosage space, exactly as the genotype
 /// path's `--phase-ensemble` averages per-haplotype copying weights: the final
@@ -1817,23 +1817,23 @@ pub(crate) fn run_gibbs_ensemble_with_memory(
         threads, execution, panel, passengers, hub, link)
 }
 
-/// The run's Gibbs chains: `LCWGS_GIBBS_RESTARTS` when set, else two under the
-/// small-panel profile (`LcwgsParams::small_profile`), else one.
+/// The run's Gibbs chains: `LCWGS_GIBBS_RESTARTS` when set, else two under
+/// `LcwgsParams::two_chains`, else one.
 pub(crate) fn gibbs_chains(params: &LcwgsParams) -> usize {
-    crate::config::usize_opt("LCWGS_GIBBS_RESTARTS").unwrap_or(if params.small_profile { 2 } else { 1 }).max(1)
+    crate::config::usize_opt("LCWGS_GIBBS_RESTARTS").unwrap_or(if params.two_chains { 2 } else { 1 }).max(1)
 }
 
-/// Seed of chain `i`: the run's seed plus `i`, or plus `1000 i` under the
-/// small-panel profile, so that runs at consecutive seeds share no chain.
+/// Seed of chain `i`: the run's seed plus `i`, or plus `1000 i` under
+/// `LcwgsParams::two_chains`, so that runs at consecutive seeds share no chain.
 pub(crate) fn chain_seed(params: &LcwgsParams, i: usize) -> u64 {
-    params.seed_or_default().wrapping_add(i as u64 * if params.small_profile { 1000 } else { 1 })
+    params.seed_or_default().wrapping_add(i as u64 * if params.two_chains { 1000 } else { 1 })
 }
 
 /// Rare-carrier augmentation (GLIMPSE2 `select_rare_pd_fg` analogue): on unless
-/// `LCWGS_NO_RARE_CARRIER` is set or the run takes the small-panel profile, whose
-/// rank-order base reaches the carriers itself.
+/// `LCWGS_NO_RARE_CARRIER` is set or under `LcwgsParams::two_chains`, whose
+/// conditioning order reaches the carriers itself.
 pub(crate) fn rare_carrier(params: &LcwgsParams) -> bool {
-    !params.small_profile && !crate::config::present("LCWGS_NO_RARE_CARRIER")
+    !params.two_chains && !crate::config::present("LCWGS_NO_RARE_CARRIER")
 }
 
 /// Whether iteration `it` re-runs the faithful selection: every burn-in
@@ -2409,7 +2409,7 @@ mod tests {
             1 => [0.9, 0.09, 0.01],
             _ => [0.05, 0.9, 0.05],
         }).collect();
-        // The big-panel order (g2), whose base is emitted index-sorted by default.
+        // The g2 order, whose base is emitted index-sorted by default.
         let params = LcwgsParams { kpbwt: 150, pbwt_modulo_cm: 0.002, n_iterations: 6, n_main_iterations: 3,
             cap: Some(super::super::faithful_select::CapPlan::rank_only(super::super::faithful_select::CapOrder::G2)),
             ..Default::default() };
@@ -2679,15 +2679,15 @@ mod tests {
                 &bm, &cm, &LcwgsParams::default(), seg));
             let pass = ChunkPassengers { ins: ins.clone(), cm: &pcm };
             let pass = (n_pass > 0).then_some(&pass);
-            for (budget, small_profile) in [(512 << 20, true), (512 << 20, false), (1 << 20, true)] {
+            for (budget, order) in [(512 << 20, Some(CapOrder::G2)), (512 << 20, Some(CapOrder::Score)), (512 << 20, None), (1 << 20, Some(CapOrder::G2))] {
                 let budget = super::super::memory::MemoryBudget::new(budget, 1024).lenient();
                 let exec = SampleExecution::Admitted(&budget);
-                let params = LcwgsParams { n_iterations: 6, n_main_iterations: 4, kpbwt: 60, pbwt_modulo_cm: 0.004, small_profile,
-                    cap: small_profile.then(|| CapPlan::rank_only(CapOrder::G2)), ..Default::default() };
+                let params = LcwgsParams { n_iterations: 6, n_main_iterations: 4, kpbwt: 60, pbwt_modulo_cm: 0.004, two_chains: order.is_some(),
+                    cap: order.map(|order| CapPlan { order, priority: (0..n_haps as u32).rev().collect(), rank_frac: 0.0 }), ..Default::default() };
                 for (n, group, pnl) in [(2, 2, Some(&panel)), (3, 2, Some(&panel)), (3, 3, Some(&panel)), (2, 2, None)] {
                     let run = |together| run_gibbs_ensemble_inner(&gl3, &bm, &cm, 1, &params, None, None, n, together, 4, exec, pnl, pass, None, None);
                     let (serial, together) = (run(1), run(group));
-                    let what = format!("n_var={n_var} chains={n} group={group} small={small_profile} panel={} budget={}", pnl.is_some(), budget.work_limit());
+                    let what = format!("n_var={n_var} chains={n} group={group} order={order:?} panel={} budget={}", pnl.is_some(), budget.work_limit());
                     for (name, x, y) in [("dosage", &serial.dosage, &together.dosage), ("gp", &serial.gp, &together.gp),
                         ("passenger dosage", &serial.pass_dosage, &together.pass_dosage), ("passenger gp", &serial.pass_gp, &together.pass_gp)] {
                         assert_eq!(bits(x), bits(y), "{name} {what}");

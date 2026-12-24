@@ -215,7 +215,23 @@ fn index_union(layers: &[Vec<i32>], n_ref: usize, cap: usize) -> Vec<u32> {
     })
 }
 
-/// How a panel-order-independent cap (`LCWGS_QUAL_TRUNC=hash|hybrid`) ranks the
+/// One sample's PBWT layer union capped at `cap` haplotypes (`0` = no cap) by how
+/// often each was harvested: a haplotype met at many sites stays close to the sample
+/// over a long stretch, one met once may be a chance match. Ties take the panel
+/// `priority`, so the set does not depend on the panel's haplotype order (as far as
+/// [`hap_priority`] has a distinct sample ID to key on).
+/// `best_first`: emitted in that order (a later prefix cut keeps the best), else ascending.
+fn score_union(layers: &[Vec<i32>], n_ref: usize, cap: usize, priority: &[u32], best_first: bool) -> Vec<u32> {
+    let mut hits = vec![0u32; n_ref];
+    for &h in layers.iter().flatten() { hits[h as usize] += 1; }
+    let mut out: Vec<u32> = priority.iter().copied().filter(|&h| hits[h as usize] > 0).collect();
+    out.sort_by_key(|&h| std::cmp::Reverse(hits[h as usize])); // stable: ties stay in priority order
+    if cap > 0 { out.truncate(cap); }
+    if !best_first { out.sort_unstable(); }
+    out
+}
+
+/// How a panel-order-independent cap (`LCWGS_QUAL_TRUNC=hash|hybrid|score`) ranks the
 /// panel: `priority` lists every panel haplotype once, best first, in an order
 /// keyed by the panel SAMPLE ID and the haplotype's number within its sample
 /// ([`hap_priority`]), never by its index. Built once per run from the panel's
@@ -231,10 +247,10 @@ pub struct CapPlan {
 
 impl CapPlan {
     /// A cap order that reads no panel priority (index, `fwd` or `g2`), chosen for
-    /// the run instead of read from `LCWGS_QUAL_TRUNC` (the big-panel default,
-    /// `super::big_panel`).
+    /// the run instead of read from `LCWGS_QUAL_TRUNC` (the small-panel profile,
+    /// `LCWGS_BIG_PANEL=rank|order`: `super::big_panel`).
     pub fn rank_only(order: CapOrder) -> Self {
-        assert!(!matches!(order, CapOrder::Hash | CapOrder::Hybrid), "a {order:?} cap needs the panel priority");
+        assert!(!order.needs_priority(), "a {order:?} cap needs the panel priority");
         CapPlan { order, priority: std::sync::Arc::from(Vec::<u32>::new()), rank_frac: 0.0 }
     }
 }
@@ -466,7 +482,7 @@ impl FaithfulSelector {
             Some(plan) => (plan.order, Some(plan.priority.clone()), plan.rank_frac),
             None => {
                 let order = qual_trunc();
-                let priority = matches!(order, CapOrder::Hash | CapOrder::Hybrid).then(|| {
+                let priority = order.needs_priority().then(|| {
                     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         crate::selphi_info!("  conditioning cap {:?} without the panel's sample IDs: the hashed order is keyed by haplotype index", order);
@@ -708,6 +724,9 @@ impl FaithfulSelector {
                     // quality-blind: keeps the LOWEST haplotype indices.
                     index_union(&self.tar.pbwt_states[s], self.panel.ref_hs.n_ref_haps, self.kpbwt)
                 }
+                CapOrder::Score => score_union(
+                    &self.tar.pbwt_states[s], self.panel.ref_hs.n_ref_haps, self.kpbwt,
+                    self.priority.as_deref().expect("score cap without a priority"), self.keep_priority_order),
                 CapOrder::Hash | CapOrder::Hybrid => priority_union(
                     &self.tar.pbwt_states[s], self.panel.ref_hs.n_ref_haps, self.kpbwt, mode,
                     self.priority.as_deref().expect("hash/hybrid cap without a priority"), self.rank_frac,
@@ -753,13 +772,21 @@ pub enum CapOrder {
     Hash,
     /// `LCWGS_QUAL_TRUNC=hybrid`: a share in `G2` order, the rest as `Hash`.
     Hybrid,
+    /// The union members harvested most often along the chunk ([`score_union`]).
+    Score,
+}
+
+impl CapOrder {
+    /// Whether the order reads the panel priority ([`hap_priority`]).
+    pub(crate) fn needs_priority(self) -> bool { matches!(self, CapOrder::Hash | CapOrder::Hybrid | CapOrder::Score) }
 }
 
 /// `LCWGS_QUAL_TRUNC` → how the per-sample conditioning union is capped at kpbwt:
 /// unset/empty/`0`/`false`/`no`/`off` = by haplotype index (shipped, byte-identical),
 /// `1`/`true`/`yes`/`on`/`fwd` = best rank layer first (forward within a layer),
 /// `g2` = GLIMPSE2's exact order, `hash` = by a panel order keyed by sample ID +
-/// haplotype number, `hybrid` = `LCWGS_HYBRID_RANK_FRAC` in `g2` order then `hash`.
+/// haplotype number, `hybrid` = `LCWGS_HYBRID_RANK_FRAC` in `g2` order then `hash`,
+/// `score` = the most often harvested first.
 /// Case-insensitive. Cached once.
 pub(crate) fn qual_trunc() -> CapOrder {
     use std::sync::OnceLock;
@@ -768,6 +795,7 @@ pub(crate) fn qual_trunc() -> CapOrder {
         Some(v) if v == "g2" => CapOrder::G2,
         Some(v) if v == "hash" => CapOrder::Hash,
         Some(v) if v == "hybrid" => CapOrder::Hybrid,
+        Some(v) if v == "score" => CapOrder::Score,
         // Old configs exported the bool as "1"/"true"; "false"/"0"/"no"/"off" and
         // an empty value stay OFF (index order) so a `--config` written before
         // this knob became a value cannot switch the experiment on by accident.
@@ -789,11 +817,11 @@ pub(crate) fn cap_hash_seed() -> u64 {
 }
 
 /// The run's order-independent cap plan when `LCWGS_QUAL_TRUNC` asks for one
-/// (`hash`/`hybrid`), with the priority keyed by the panel's sample IDs. `None`
+/// (`hash`/`hybrid`/`score`), with the priority keyed by the panel's sample IDs. `None`
 /// for every other order (the selector then reads `LCWGS_QUAL_TRUNC` itself).
 pub(crate) fn cap_plan_from_env(sample_ids: &[String], n_haps: usize) -> Option<CapPlan> {
     let order = qual_trunc();
-    if !matches!(order, CapOrder::Hash | CapOrder::Hybrid) { return None; }
+    if !order.needs_priority() { return None; }
     let seed = cap_hash_seed();
     let rank_frac = hybrid_rank_frac();
     crate::selphi_info!("  conditioning cap: {:?} order keyed by panel sample ID (seed {}{})", order, seed,
@@ -1117,6 +1145,35 @@ mod tests {
         }
     }
 
+    /// The score cap: the most often harvested first, ties by the panel priority, the
+    /// same haplotypes whatever order the panel lists its samples in.
+    #[test]
+    fn score_cap_counts_harvests_and_ignores_panel_order() {
+        use crate::lcwgs::hmm::reference_pack::Xs;
+        let layers = vec![vec![3, 1, 3], vec![5, 1, 3], vec![0, 7]];
+        let pri = [7, 6, 5, 4, 3, 2, 1, 0];
+        assert_eq!(score_union(&layers, 8, 0, &pri, true), [3, 1, 7, 5, 0]);
+        assert_eq!(score_union(&layers, 8, 3, &pri, true), [3, 1, 7]);
+        assert_eq!(score_union(&layers, 8, 3, &pri, false), [1, 3, 7]);
+        assert!(score_union(&[Vec::new()], 8, 3, &pri, true).is_empty());
+
+        let mut rng = Xs(0x510E_527F_ADE6_82D1);
+        let n_samples = 517;
+        let ids: Vec<String> = (0..n_samples).map(|s| format!("S{s}")).collect();
+        // Reversed panel: sample s moves to n - 1 - s.
+        let ids_p: Vec<String> = ids.iter().rev().cloned().collect();
+        let map = |h: u32| 2 * (n_samples as u32 - 1 - h / 2) + h % 2;
+        let (pri, pri_p) = (hap_priority(&ids, 2 * n_samples, CAP_HASH_SEED), hap_priority(&ids_p, 2 * n_samples, CAP_HASH_SEED));
+        for _ in 0..30 {
+            let layers = random_layers(&mut rng, 2 * n_samples);
+            let layers_p: Vec<Vec<i32>> = layers.iter().map(|l| l.iter().map(|&h| map(h as u32) as i32).collect()).collect();
+            for cap in [0, 1, 64, 300] {
+                let got: Vec<u32> = score_union(&layers, 2 * n_samples, cap, &pri, true).into_iter().map(map).collect();
+                assert_eq!(got, score_union(&layers_p, 2 * n_samples, cap, &pri_p, true), "cap {cap}");
+            }
+        }
+    }
+
     /// Shape of the hash/hybrid caps: min(K, |union|) distinct members of the
     /// union. In priority order: hash = the union members first in the
     /// priority; hybrid = the `g2` prefix of round(f*K) (f*|union| uncapped),
@@ -1202,9 +1259,10 @@ mod tests {
         assert!(p[..50].iter().any(|&h| h >= 50) && p[..50].iter().any(|&h| h < 50));
     }
 
-    /// A selector driven with a hash/hybrid plan returns per-sample sets of at
+    /// A selector driven with a hash/hybrid/score plan returns per-sample sets of at
     /// most kpbwt valid haplotypes shared by both haplotypes of the sample, and
-    /// the hash plan keeps more than the low-index block the index cap keeps.
+    /// the hash plan keeps more than the low-index block the index cap keeps; the score
+    /// plan keeps the members counted most often, ties by the priority.
     #[test]
     fn selector_with_cap_plan() {
         use crate::lcwgs::hmm::reference_pack as rp;
@@ -1219,7 +1277,8 @@ mod tests {
         }).collect();
         let ids: Vec<String> = (0..n_haps / 2).map(|s| format!("s{s}")).collect();
         let pri: std::sync::Arc<[u32]> = hap_priority(&ids, n_haps, CAP_HASH_SEED).into();
-        for order in [CapOrder::Hash, CapOrder::Hybrid] {
+        let mut capped = 0;
+        for order in [CapOrder::Hash, CapOrder::Hybrid, CapOrder::Score] {
             let params = LcwgsParams { kpbwt: 150, pbwt_modulo_cm: 0.002,
                 cap: Some(CapPlan { order, priority: pri.clone(), rank_frac: 0.5 }), ..Default::default() };
             let mut sel = FaithfulSelector::build(&bm, &cm, &gl3, n_samples, &params, 11);
@@ -1233,12 +1292,22 @@ mod tests {
                     if it > 0 && order == CapOrder::Hash {
                         assert!(cond[2 * s].iter().any(|&h| h >= 600), "hash cap kept only low indices");
                     }
+                    if it > 0 && order == CapOrder::Score {
+                        let all: Vec<i32> = sel.tar.pbwt_states[s].iter().flatten().copied().collect();
+                        let mut want: Vec<u32> = (0..n_haps as u32).filter(|&h| all.contains(&(h as i32))).collect();
+                        want.sort_by_key(|&h| (std::cmp::Reverse(all.iter().filter(|&&x| x == h as i32).count()),
+                            pri.iter().position(|&x| x == h)));
+                        if want.len() > 150 { capped += 1; }
+                        want.truncate(150);
+                        assert_eq!(cond[2 * s], want, "iteration {it} sample {s}");
+                    }
                 }
             }
         }
+        assert!(capped > 0, "the score cap never bit");
     }
 
-    /// The big-panel default (a `g2` plan chosen for the run, no priority, see
+    /// A `g2` plan chosen for the run (no priority: the small-panel profile, see
     /// `big_panel`) selects exactly what `LCWGS_QUAL_TRUNC=g2` selects: GLIMPSE2's
     /// rank order, the membership emitted ascending.
     #[test]
