@@ -353,7 +353,7 @@ fn write_header<W: Write>(w: &mut W, meta: &[Vec<u8>], contigs: &[String], o: &O
     let version = meta.iter().find(|l| l.starts_with(b"##fileformat="));
     w.write_all(version.map_or(b"##fileformat=VCFv4.2", |l| l.as_slice()))?;
     w.write_all(b"\n")?;
-    writeln!(w, "##source=Selphi_v{} SelfDecode\u{2122}", env!("CARGO_PKG_VERSION"))?;
+    writeln!(w, "##source=Selphi_v{}", env!("CARGO_PKG_VERSION"))?;
     crate::io::vcf_fmt::write_extra_header_lines(w, o.header_lines)?;
     writeln!(w, "##FILTER=<ID=PASS,Description=\"All filters passed\">")?;
     writeln!(w, "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Estimated ALT Allele Frequencies\">")?;
@@ -662,6 +662,7 @@ mod tests {
         let got = lines_of(&out);
         assert_eq!(got.last().unwrap(), "22\t10\t.\tA\tC\t.\t.\tAF=0.7500;AC=3;AN=4\tGT:PQ\t0|1:7\t1|1");
         assert!(got.iter().any(|l| l == "##imputation_panel=panel.reference.bcf"));
+        assert!(got.iter().any(|l| l == concat!("##source=Selphi_v", env!("CARGO_PKG_VERSION"))));
         assert!(got.iter().any(|l| l == "##contig=<ID=22>"));
         assert!(got.iter().any(|l| l.starts_with("##FORMAT=<ID=PQ,")));
     }

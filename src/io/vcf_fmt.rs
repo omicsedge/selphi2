@@ -179,7 +179,7 @@ pub(crate) fn write_imputation_vcf_header<W: Write>(
     source_suffix: &str,
 ) -> std::io::Result<()> {
     writeln!(w, "##fileformat=VCFv4.2")?;
-    writeln!(w, "##source=Selphi_v{version} SelfDecode™{source_suffix}")?;
+    writeln!(w, "##source=Selphi_v{version}{source_suffix}")?;
     write_extra_header_lines(w, extra_lines)?;
     writeln!(w, "##FILTER=<ID=PASS,Description=\"All filters passed\">")?;
     writeln!(w, "##INFO=<ID=IMP,Number=0,Type=Flag,Description=\"Imputed marker\">")?;
@@ -403,6 +403,17 @@ mod header_gp_tests {
         }
         assert_eq!(structured_fields("<ID=x,D=\"a,b\",L=[1,2],N=<p,q>,E=>"),
             Ok(vec![("ID", "x"), ("D", "\"a,b\""), ("L", "[1,2]"), ("N", "<p,q>"), ("E", "")]));
+    }
+
+    #[test]
+    fn the_source_line_names_only_the_program() {
+        let s = ["S".to_string()];
+        let (mut vcf, mut bcf) = (Vec::new(), Vec::new());
+        write_imputation_vcf_header(&mut vcf, &s, "##contig=<ID=22>", "9.9", false, false, &[], "").unwrap();
+        crate::io::bcf_encode::write_bcf_header(&mut bcf, 1, &s, "##contig=<ID=22>", "9.9", false, false, &[]);
+        for h in [vcf, bcf] {
+            assert!(String::from_utf8_lossy(&h).lines().any(|l| l == "##source=Selphi_v9.9"));
+        }
     }
 
     #[test]
