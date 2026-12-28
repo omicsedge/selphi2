@@ -404,7 +404,7 @@ impl LcwgsVcfWriter {
         let mut w = bgzf_writer(path, PAR_BUFWRITER)?;
         let contig_names = crate::io::bcf_encode::contig_names_from_header_lines(contig_lines);
         writeln!(w, "##fileformat=VCFv4.2")?;
-        writeln!(w, "##source=Selphi_v{}_lcWGS SelfDecode\u{2122}", env!("CARGO_PKG_VERSION"))?;
+        writeln!(w, "##source=Selphi_v{}_lcWGS", env!("CARGO_PKG_VERSION"))?;
         crate::io::vcf_fmt::write_extra_header_lines(&mut w, extra_header)?;
         writeln!(w, "##FILTER=<ID=PASS,Description=\"All filters passed\">")?;
         writeln!(w, "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Estimated ALT allele frequency\">")?;
@@ -578,7 +578,7 @@ mod tests {
         };
         let contig_names = crate::io::bcf_encode::contig_names_from_header_lines(&contig_lines);
         writeln!(w, "##fileformat=VCFv4.2")?;
-        writeln!(w, "##source=Selphi_v{}_lcWGS SelfDecode\u{2122}", env!("CARGO_PKG_VERSION"))?;
+        writeln!(w, "##source=Selphi_v{}_lcWGS", env!("CARGO_PKG_VERSION"))?;
         writeln!(w, "##FILTER=<ID=PASS,Description=\"All filters passed\">")?;
         writeln!(w, "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Estimated ALT allele frequency\">")?;
         writeln!(w, "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">")?;

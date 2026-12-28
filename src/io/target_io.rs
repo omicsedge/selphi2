@@ -842,7 +842,7 @@ fn write_gt_vcf_header<W: std::io::Write>(
     extra_header: &[String],
 ) -> std::io::Result<()> {
     writeln!(w, "##fileformat=VCFv4.2")?;
-    writeln!(w, "##source=Selphi_v{} SelfDecode\u{2122}{}", env!("CARGO_PKG_VERSION"), source_suffix)?;
+    writeln!(w, "##source=Selphi_v{}{}", env!("CARGO_PKG_VERSION"), source_suffix)?;
     crate::io::vcf_fmt::write_extra_header_lines(w, extra_header)?;
     writeln!(w, "##FILTER=<ID=PASS,Description=\"All filters passed\">")?;
     writeln!(w, "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Estimated ALT Allele Frequencies\">")?;

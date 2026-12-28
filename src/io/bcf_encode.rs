@@ -58,7 +58,7 @@ pub fn write_bcf_header(
 
     use std::io::Write;
     writeln!(header_text, "##fileformat=VCFv4.2").unwrap();
-    writeln!(header_text, "##source=Selphi_v{version} SelfDecode™").unwrap();
+    writeln!(header_text, "##source=Selphi_v{version}").unwrap();
     crate::io::vcf_fmt::write_extra_header_lines(&mut header_text, extra_lines).unwrap();
     writeln!(header_text, "##FILTER=<ID=PASS,Description=\"All filters passed\",IDX={}>", FILTER_PASS_IDX).unwrap();
     writeln!(header_text, "##INFO=<ID=IMP,Number=0,Type=Flag,Description=\"Imputed marker\",IDX={}>", INFO_IMP_IDX).unwrap();
