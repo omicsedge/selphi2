@@ -14,6 +14,7 @@ pub mod pbwt_neighbor;
 pub(crate) mod pbwt_fm;
 pub mod ibd2_tracks;
 pub mod alpha_diag;
+mod alpha_blocks;
 pub mod hmm_segment;
 pub mod hmm_segment_f64;
 pub mod sampling;

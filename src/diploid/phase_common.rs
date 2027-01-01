@@ -191,7 +191,7 @@ fn window_bound(cond: &CondCtx, w_first: usize, w_last: usize) -> (usize, usize)
     }
     let mis = graph.missing_in(w_l0, w_l1);
     let cond_set = 2 * k * 8;
-    let alpha = segs * (k * HAP_NUMBER * 4 + HAP_NUMBER * 4 + 4 + 2 * 8)
+    let alpha = super::alpha_blocks::alpha_store_bound(segs, k) + segs * (HAP_NUMBER * 4 + 4 + 2 * 8)
         + super::hmm_segment::missing_store_bound(mis, k);
     let state = (k * HAP_NUMBER + 8) * 4 + k * 4;
     let bitmatrix = loci * k.div_ceil(64) * 8 + k * (8 + 4);
