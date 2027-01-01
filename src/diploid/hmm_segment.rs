@@ -215,6 +215,7 @@ pub(crate) fn seg_path() -> SegPath {
 /// head shadows INIT (state vector stays zeroed) and one on a segment head
 /// shadows COLLAPSE. The env var is read exactly once.
 use super::alpha_diag;
+use super::alpha_blocks::{reuse_slots, AlphaBlocks};
 
 pub(crate) fn rare_dispatch_position_first() -> bool {
     use std::sync::OnceLock;
@@ -629,7 +630,9 @@ pub struct SegmentHmm {
     pub(crate) path: SegPath,
 
     // Saved Alpha arrays per segment (for transition prob computation)
-    pub alpha_store: Vec<Vec<f32>>,       // per-segment: full prob[k*HAP+h] snapshot
+    pub alpha_store: Vec<Vec<f32>>,       // full prob[k*HAP+h] snapshots, by `alpha_blocks`
+    /// The segments whose snapshot is stored, and where.
+    alpha_blocks: AlphaBlocks,
     pub alpha_sum_store: Vec<[f32; HAP_NUMBER]>, // per-segment: probSumH snapshot
     alpha_sum_sum_store: Vec<f32>,    // per-segment: probSumT snapshot
     alpha_locus: Vec<usize>,          // per-segment: locus that last UPDATED the state
@@ -656,6 +659,9 @@ pub struct SegmentHmm {
     /// Tests: `(slots, checkpoints)` for every segment instead of `replay_split`'s.
     #[cfg(test)]
     split_override: Option<(usize, usize)>,
+    /// Tests: segments per block of the forward store instead of as many as fit.
+    #[cfg(test)]
+    block_override: Option<usize>,
     /// Tests: loci the replays have walked.
     #[cfg(test)]
     replay_steps: usize,
@@ -684,6 +690,7 @@ impl SegmentHmm {
             #[cfg(test)]
             path: seg_path(),
             alpha_store: Vec::new(),
+            alpha_blocks: AlphaBlocks::default(),
             alpha_sum_store: Vec::new(),
             alpha_sum_sum_store: Vec::new(),
             alpha_locus: Vec::new(),
@@ -697,6 +704,8 @@ impl SegmentHmm {
             force_replay: false,
             #[cfg(test)]
             split_override: None,
+            #[cfg(test)]
+            block_override: None,
             #[cfg(test)]
             replay_steps: 0,
             spare_prob: AlignedF32::new(0),
@@ -1532,31 +1541,19 @@ impl SegmentHmm {
     // -----------------------------------------------------------------------
 
     fn save_alpha(&mut self, seg_idx: usize, locus_updated: usize, locus_seg_end: usize) {
-        let n = self.n_cond * HAP_NUMBER;
-        // Pre-allocate flat storage on first use
-        if self.alpha_store.is_empty() || self.alpha_store[0].is_empty() {
-            // Estimate max segments and pre-allocate
-            while self.alpha_store.len() <= seg_idx {
-                self.alpha_store.push(vec![0.0f32; n]);
-                self.alpha_sum_store.push([0.0; HAP_NUMBER]);
-                self.alpha_sum_sum_store.push(0.0);
-                self.alpha_locus.push(0);
-                self.alpha_locus_seg_end.push(0);
-            }
-        }
-        while self.alpha_store.len() <= seg_idx {
-            self.alpha_store.push(vec![0.0f32; n]);
-            self.alpha_sum_store.push([0.0; HAP_NUMBER]);
-            self.alpha_sum_sum_store.push(0.0);
-            self.alpha_locus.push(0);
-            self.alpha_locus_seg_end.push(0);
-        }
-        // Copy without allocation (same size guaranteed)
-        self.alpha_store[seg_idx].copy_from_slice(&self.prob);
+        if self.alpha_blocks.stored_by_forward(seg_idx) { self.store_state(seg_idx); }
         self.alpha_sum_store[seg_idx] = self.prob_sum_h;
         self.alpha_sum_sum_store[seg_idx] = self.prob_sum_t;
         self.alpha_locus[seg_idx] = locus_updated;
         self.alpha_locus_seg_end[seg_idx] = locus_seg_end;
+    }
+
+    /// The state vector into segment `seg_idx`'s slot of the forward store.
+    fn store_state(&mut self, seg_idx: usize) {
+        let slot = &mut self.alpha_store[self.alpha_blocks.slot(seg_idx)];
+        slot.clear();
+        slot.reserve_exact(self.prob.len());
+        slot.extend_from_slice(&self.prob);
     }
 
     // -----------------------------------------------------------------------
@@ -1624,18 +1621,11 @@ impl SegmentHmm {
         let n_cond = self.n_cond;
         let n_window_segs = seg_last - seg_first + 1;
         let prob_size = n_cond * HAP_NUMBER;
-        // Reuse alpha storage across windows (resize instead of re-allocate).
-        // Every slot 0..n_window_segs is overwritten by save_alpha below (one
-        // per segment of the window) before the backward pass reads it, so a
-        // slot that already has the right length is not zero-filled again.
-        self.alpha_store.resize(n_window_segs, Vec::new());
-        self.alpha_store.truncate(n_window_segs);
-        for s in 0..n_window_segs {
-            if self.alpha_store[s].len() != prob_size {
-                self.alpha_store[s].clear();
-                self.alpha_store[s].resize(prob_size, 0.0f32);
-            }
-        }
+        self.alpha_blocks = AlphaBlocks::new(n_window_segs, prob_size * 4);
+        #[cfg(test)]
+        if let Some(b) = self.block_override { self.alpha_blocks = AlphaBlocks::of(n_window_segs, b); }
+        // Each slot is written before the backward reads it.
+        reuse_slots(&mut self.alpha_store, self.alpha_blocks.n_states(), prob_size);
         self.alpha_sum_store.clear();
         self.alpha_sum_store.resize(n_window_segs, [0.0f32; HAP_NUMBER]);
         self.alpha_sum_sum_store.clear();
@@ -1817,6 +1807,58 @@ impl SegmentHmm {
         replay_split(self.n_cond * HAP_NUMBER, 4, m)
     }
 
+    /// Sets the backward's state aside while a replay uses the HMM's; its sums,
+    /// for [`Self::resume_backward`].
+    fn pause_backward(&mut self) -> ([f32; HAP_NUMBER], f32) {
+        std::mem::swap(&mut self.prob, &mut self.spare_prob);
+        std::mem::swap(&mut self.prob_sum_k, &mut self.spare_sum_k);
+        self.prob.resize(self.n_cond * HAP_NUMBER);
+        self.prob_sum_k.resize(self.n_cond, 0.0);
+        (self.prob_sum_h, self.prob_sum_t)
+    }
+
+    fn resume_backward(&mut self, (sum_h, sum_t): ([f32; HAP_NUMBER], f32)) {
+        std::mem::swap(&mut self.prob, &mut self.spare_prob);
+        std::mem::swap(&mut self.prob_sum_k, &mut self.spare_sum_k);
+        self.prob_sum_h = sum_h;
+        self.prob_sum_t = sum_t;
+    }
+
+    /// The forward as it stood before segment `rel` of the window, whose first
+    /// locus is `start`: the stored end of the previous segment, or the zeroed
+    /// window head.
+    fn restart_forward(&mut self, rel: usize, start: usize) -> FwdCursor {
+        if rel == 0 {
+            self.prob.fill(0.0);
+            self.prob_sum_k.fill(0.0);
+            self.prob_sum_h = [0.0; HAP_NUMBER];
+            self.prob_sum_t = 0.0;
+            return FwdCursor { prev_abs_locus: start, abs_ambiguous: self.seg_amb0[0] };
+        }
+        self.prob.copy_from_slice(&self.alpha_store[self.alpha_blocks.slot(rel - 1)]);
+        self.prob_sum_h = self.alpha_sum_store[rel - 1];
+        self.prob_sum_t = self.alpha_sum_sum_store[rel - 1];
+        self.sum_k();
+        FwdCursor { prev_abs_locus: self.alpha_locus[rel - 1], abs_ambiguous: self.seg_amb0[rel] }
+    }
+
+    /// Re-runs the forward over segments `rels` of the window and stores their
+    /// states ([`AlphaBlocks::replay_range`]): same kernels from the same state,
+    /// hence the forward's own bits.
+    fn replay_block(&mut self, f: &FwdIn<'_>, seg_first: usize, rels: std::ops::Range<usize>) {
+        let backward = self.pause_backward();
+        let mut cur = self.restart_forward(rels.start, f.graph.segment_start(seg_first + rels.start));
+        for rel in rels {
+            let start = f.graph.segment_start(seg_first + rel);
+            for vi in start..start + f.graph.lengths[seg_first + rel] as usize {
+                self.forward_locus(f, vi, rel == 0, vi == start, &mut cur, false);
+            }
+            self.sum_k();
+            self.store_state(rel);
+        }
+        self.resume_backward(backward);
+    }
+
     /// The forward state at missing loci of segment `seg`, for the backward's
     /// IMPUTE: re-runs the forward over the segment up to locus `upto`, keeping
     /// the states at the segment's missing loci with ordinals `lo..=hi` (counted
@@ -1833,11 +1875,7 @@ impl SegmentHmm {
                       lo: usize, hi: usize, s: usize) {
         let graph = f.graph;
         let n = self.n_cond * HAP_NUMBER;
-        std::mem::swap(&mut self.prob, &mut self.spare_prob);
-        std::mem::swap(&mut self.prob_sum_k, &mut self.spare_sum_k);
-        let (bwd_sum_h, bwd_sum_t) = (self.prob_sum_h, self.prob_sum_t);
-        self.prob.resize(n);
-        self.prob_sum_k.resize(self.n_cond, 0.0);
+        let backward = self.pause_backward();
         let rel = seg - seg_first;
         let start = graph.segment_start(seg);
         let from = self.ckpts.start_below(lo);
@@ -1850,18 +1888,8 @@ impl SegmentHmm {
             self.prob_sum_h = c.sum_h;
             self.prob_sum_t = c.sum_t;
             (FwdCursor { prev_abs_locus: c.prev_abs, abs_ambiguous: c.abs_ambiguous }, c.vi + 1, c.ord + 1)
-        } else if rel == 0 {
-            self.prob.fill(0.0);
-            self.prob_sum_k.fill(0.0);
-            self.prob_sum_h = [0.0; HAP_NUMBER];
-            self.prob_sum_t = 0.0;
-            (FwdCursor { prev_abs_locus: start, abs_ambiguous: self.seg_amb0[0] }, start, 0)
         } else {
-            self.prob[..n].copy_from_slice(&self.alpha_store[rel - 1]);
-            self.prob_sum_h = self.alpha_sum_store[rel - 1];
-            self.prob_sum_t = self.alpha_sum_sum_store[rel - 1];
-            self.sum_k();
-            (FwdCursor { prev_abs_locus: self.alpha_locus[rel - 1], abs_ambiguous: self.seg_amb0[rel] }, start, 0)
+            (self.restart_forward(rel, start), start, 0)
         };
         let n_keep = hi + 1 - lo;
         grow_exact(&mut self.mis_alpha, n_keep * n, 0.0);
@@ -1889,10 +1917,7 @@ impl SegmentHmm {
         }
         debug_assert_eq!(next_ck, plan.len());
         self.ckpts.put_plan(plan);
-        std::mem::swap(&mut self.prob, &mut self.spare_prob);
-        std::mem::swap(&mut self.prob_sum_k, &mut self.spare_sum_k);
-        self.prob_sum_h = bwd_sum_h;
-        self.prob_sum_t = bwd_sum_t;
+        self.resume_backward(backward);
     }
 
     /// Backward pass: compute transition probabilities between segments.
@@ -1990,7 +2015,12 @@ impl SegmentHmm {
 
             // Pointer to this variant's compact bitmatrix row (window-relative indexing)
             let bm_row = unsafe { bm_ptr.add((vi - locus_offset) * k_words) };
-            if mis_w > 0 && !self.mis_stored && curr_seg_locus == graph.lengths[curr_seg] as usize - 1 {
+            let is_first_in_seg = curr_seg_locus == graph.lengths[curr_seg] as usize - 1;
+            if is_first_in_seg {
+                let rels = self.alpha_blocks.replay_range(curr_seg - seg_first);
+                if !rels.is_empty() { self.replay_block(&f, seg_first, rels); }
+            }
+            if mis_w > 0 && !self.mis_stored && is_first_in_seg {
                 let s0 = graph.segment_start(curr_seg);
                 seg_mis_next = graph.missing_in(s0, vi);
                 replay_lo = seg_mis_next;
@@ -2006,7 +2036,6 @@ impl SegmentHmm {
             } else {
                 self.transition_params_full(vi, prev_abs_locus, trans, &hmm_params.cm_f32, hmm_params.ne, hmm_params.n_haps)
             };
-            let is_first_in_seg = curr_seg_locus == graph.lengths[curr_seg] as usize - 1;
             if first_locus {
                 if is_hom { self.init_hom_bm(var_get_hap0(e, byte), bm_row); }
                 else if is_amb { self.init_amb_bm(graph.ambiguous[abs_ambiguous], bm_row); }
@@ -2111,9 +2140,9 @@ impl SegmentHmm {
         let n_cond = self.n_cond;
         let mut sum_h = 0.0f32;
 
-        let alpha_full = if seg_rel > 0 && seg_rel - 1 < self.alpha_store.len()
-            && !self.alpha_store[seg_rel - 1].is_empty() {
-            &self.alpha_store[seg_rel - 1]
+        let slot = self.alpha_blocks.slot(seg_rel - 1);
+        let alpha_full = if slot < self.alpha_store.len() && !self.alpha_store[slot].is_empty() {
+            &self.alpha_store[slot]
         } else {
             // No saved alpha — use probSumH as fallback
             self.h_probs = [0.0; HAP_NUMBER * HAP_NUMBER];
@@ -2836,6 +2865,64 @@ mod seg_kernel_tests {
             assert!(f_one == f_flat && f_one == f_ck && f_one == f_deep, "case {case}: f64 imputed probabilities");
             assert!(ft_one == ft_flat && ft_one == ft_ck && ft_one == ft_deep, "case {case}: f64 transitions");
             assert!(f_steps_flat > 5 * walk && f_steps_ck < 3 * walk, "case {case}: {f_steps_flat} {f_steps_ck}");
+        }
+    }
+
+    /// A window that keeps its forward states in blocks and replays them gives the
+    /// bits of one that keeps them all, in f32 (every kernel path) and f64, with
+    /// missing loci replayed or stored, rare-hom skips, and one HMM reused across
+    /// windows of other sizes.
+    #[test]
+    fn replayed_blocks_equal_the_full_store() {
+        use super::super::hmm_segment_f64::SegmentHmmF64;
+        let mut rng = TestRng::new(31);
+        let n_var = 900usize;
+        let mut geno = vec![0u8; n_var * 2];
+        for v in 0..n_var {
+            geno[2 * v] = rng.chance(0.4) as u8;
+            geno[2 * v + 1] = rng.chance(0.4) as u8;
+            if rng.chance(0.05) { geno[2 * v] = 128; geno[2 * v + 1] = 128; }
+        }
+        let graph = build_graph(0, &geno, n_var, None);
+        let cm: Vec<f64> = (0..n_var).map(|i| i as f64 * 0.01).collect();
+        let mut params = super::super::params::HmmParams::new(&cm, 1000, 15000.0);
+        for v in 0..n_var {
+            if geno[2 * v] < 2 && geno[2 * v] == geno[2 * v + 1] && rng.chance(0.2) {
+                params.rare_allele[v] = 1 - geno[2 * v] as i8;
+            }
+        }
+        let n_seg = graph.n_segments;
+        assert!(n_seg > 60, "{n_seg}");
+        for path in host_seg_paths() {
+            let mut hmm = SegmentHmm::new(1);
+            hmm.path = path;
+            for (s, e, k) in [(0usize, n_seg - 1, 37usize), (5, n_seg / 2, 130), (n_seg / 3, n_seg - 1, 8)] {
+                let l0 = graph.segment_start(s);
+                let kw = k.div_ceil(64);
+                let cond_bm: Vec<u64> = (0..(n_var - l0) * kw).map(|_| rng.next()).collect();
+                let haps: Vec<usize> = (0..k).collect();
+                let bit = |v: usize, h: usize| (cond_bm[(v - l0) * kw + h / 64] >> (h % 64)) & 1 == 1;
+                let bits = |(t, m): (Vec<f64>, Vec<f32>)| -> (Vec<u64>, Vec<u32>) {
+                    (t.iter().map(|x| x.to_bits()).collect(), m.iter().map(|x| x.to_bits()).collect())
+                };
+                let mut h64 = SegmentHmmF64::new(k);
+                let (mut want, mut want64) = (None, None);
+                for block in [n_seg, 1, 2, 7, 25] {
+                    for force_replay in [false, true] {
+                        hmm.block_override = Some(block);
+                        hmm.force_replay = force_replay;
+                        hmm.resize_for(k);
+                        hmm.forward_rare_direct(&graph, &cond_bm, kw, l0, &params.trans, s, e, &params.rare_allele, &params);
+                        assert!(!hmm.has_underflow());
+                        let got = bits(hmm.backward_rare_direct(&graph, &cond_bm, kw, l0, &params.trans, s, e, &params.rare_allele, &params));
+                        assert!(got == *want.get_or_insert_with(|| got.clone()), "{path:?} k {k} block {block}");
+                    }
+                    h64.block_override = Some(block);
+                    h64.forward_rare(&graph, &haps, &bit, &params.trans, s, e, &params.rare_allele, &params);
+                    let got = bits(h64.backward_rare(&graph, &haps, &bit, &params.trans, s, e, &params.rare_allele, &params));
+                    assert!(got == *want64.get_or_insert_with(|| got.clone()), "f64 k {k} block {block}");
+                }
+            }
         }
     }
 

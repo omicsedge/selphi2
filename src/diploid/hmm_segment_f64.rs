@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use super::params::{HAP_NUMBER, ED, EE};
 use super::genotype_graph::*;
 use super::alpha_diag;
+use super::alpha_blocks::AlphaBlocks;
 use super::hmm_segment::{rare_dispatch_position_first, rare_dispatch_diag, ReplayCkpts,
     DIAG_SKIP_WINDOW_HEAD, DIAG_SKIP_SEG_HEAD};
 
@@ -95,6 +96,7 @@ pub struct SegmentHmmF64 {
     pub prob_sum_t: f64,
     pub n_cond: usize,
     alpha_store: Vec<Vec<f64>>,
+    alpha_blocks: AlphaBlocks,
     alpha_sum_store: Vec<[f64; HAP_NUMBER]>,
     alpha_sum_sum_store: Vec<f64>,
     alpha_locus: Vec<usize>,
@@ -114,6 +116,9 @@ pub struct SegmentHmmF64 {
     /// Tests: `(slots, checkpoints)` for every segment; see the f32 twin.
     #[cfg(test)]
     pub(super) split_override: Option<(usize, usize)>,
+    /// Tests: segments per block of the forward store; see the f32 twin.
+    #[cfg(test)]
+    pub(super) block_override: Option<usize>,
     /// Tests: loci the replays have walked.
     #[cfg(test)]
     pub(super) replay_steps: usize,
@@ -149,6 +154,7 @@ impl SegmentHmmF64 {
             prob_sum_t: 0.0,
             n_cond,
             alpha_store: Vec::new(),
+            alpha_blocks: AlphaBlocks::default(),
             alpha_sum_store: Vec::new(),
             alpha_sum_sum_store: Vec::new(),
             alpha_locus: Vec::new(),
@@ -163,6 +169,8 @@ impl SegmentHmmF64 {
             sum_h_probs: 0.0,
             #[cfg(test)]
             split_override: None,
+            #[cfg(test)]
+            block_override: None,
             #[cfg(test)]
             replay_steps: 0,
             #[cfg(test)]
@@ -371,19 +379,19 @@ impl SegmentHmmF64 {
 
     // -- ALPHA SAVE --
     fn save_alpha(&mut self, seg_idx: usize, locus_updated: usize, locus_seg_end: usize) {
-        let n = self.n_cond * HAP_NUMBER;
-        while self.alpha_store.len() <= seg_idx {
-            self.alpha_store.push(vec![0.0; n]);
-            self.alpha_sum_store.push([0.0; HAP_NUMBER]);
-            self.alpha_sum_sum_store.push(0.0);
-            self.alpha_locus.push(0);
-            self.alpha_locus_seg_end.push(0);
-        }
-        self.alpha_store[seg_idx][..n].copy_from_slice(&self.prob[..n]);
+        if self.alpha_blocks.stored_by_forward(seg_idx) { self.store_state(seg_idx); }
         self.alpha_sum_store[seg_idx] = self.prob_sum_h;
         self.alpha_sum_sum_store[seg_idx] = self.prob_sum_t;
         self.alpha_locus[seg_idx] = locus_updated;
         self.alpha_locus_seg_end[seg_idx] = locus_seg_end;
+    }
+
+    /// The state vector into segment `seg_idx`'s slot of the forward store.
+    fn store_state(&mut self, seg_idx: usize) {
+        let slot = &mut self.alpha_store[self.alpha_blocks.slot(seg_idx)];
+        slot.clear();
+        slot.reserve_exact(self.prob.len());
+        slot.extend_from_slice(&self.prob);
     }
 
     // -- TRANSITION PARAMS --
@@ -410,9 +418,9 @@ impl SegmentHmmF64 {
         let n_cond = self.n_cond;
         let mut sum_h = 0.0f64;
 
-        let alpha_full = if seg_rel > 0 && seg_rel - 1 < self.alpha_store.len()
-            && !self.alpha_store[seg_rel - 1].is_empty() {
-            &self.alpha_store[seg_rel - 1]
+        let slot = self.alpha_blocks.slot(seg_rel - 1);
+        let alpha_full = if slot < self.alpha_store.len() && !self.alpha_store[slot].is_empty() {
+            &self.alpha_store[slot]
         } else {
             self.h_probs = [0.0; HAP_NUMBER * HAP_NUMBER];
             for h1 in 0..HAP_NUMBER {
@@ -497,7 +505,10 @@ impl SegmentHmmF64 {
     ) where F: Fn(usize, usize) -> bool {
         let n_cond = self.n_cond;
         let n_segs = seg_last - seg_first + 1;
-        self.alpha_store = vec![vec![0.0; n_cond*HAP_NUMBER]; n_segs];
+        self.alpha_blocks = AlphaBlocks::new(n_segs, n_cond * HAP_NUMBER * 8);
+        #[cfg(test)]
+        if let Some(b) = self.block_override { self.alpha_blocks = AlphaBlocks::of(n_segs, b); }
+        self.alpha_store.resize(self.alpha_blocks.n_states(), Vec::new());
         self.alpha_sum_store = vec![[0.0; HAP_NUMBER]; n_segs];
         self.alpha_sum_sum_store = vec![0.0; n_segs];
         self.alpha_locus = vec![0; n_segs];
@@ -611,22 +622,70 @@ impl SegmentHmmF64 {
         }
     }
 
+    /// The backward's state set aside for a replay; see the f32 twin.
+    fn pause_backward(&mut self) -> ([f64; HAP_NUMBER], f64) {
+        std::mem::swap(&mut self.prob, &mut self.spare_prob);
+        std::mem::swap(&mut self.prob_sum_k, &mut self.spare_sum_k);
+        self.prob.resize(self.n_cond * HAP_NUMBER, 0.0);
+        self.prob_sum_k.resize(self.n_cond, 0.0);
+        (self.prob_sum_h, self.prob_sum_t)
+    }
+
+    fn resume_backward(&mut self, (sum_h, sum_t): ([f64; HAP_NUMBER], f64)) {
+        std::mem::swap(&mut self.prob, &mut self.spare_prob);
+        std::mem::swap(&mut self.prob_sum_k, &mut self.spare_sum_k);
+        self.prob_sum_h = sum_h;
+        self.prob_sum_t = sum_t;
+    }
+
+    /// The forward as it stood before segment `rel`; see the f32 twin. The f64
+    /// forward starts from a fresh state vector (zeros), which is where a replay
+    /// of the window's first segment starts too.
+    fn restart_forward(&mut self, rel: usize, start: usize) -> Cursor64 {
+        if rel == 0 {
+            self.prob.fill(0.0);
+            self.prob_sum_k.fill(0.0);
+            self.prob_sum_h = [0.0; HAP_NUMBER];
+            self.prob_sum_t = 0.0;
+            return Cursor64 { prev_abs: start, abs_ambiguous: self.seg_amb0[0] };
+        }
+        self.prob.copy_from_slice(&self.alpha_store[self.alpha_blocks.slot(rel - 1)]);
+        self.prob_sum_h = self.alpha_sum_store[rel - 1];
+        self.prob_sum_t = self.alpha_sum_sum_store[rel - 1];
+        self.sum_k();
+        Cursor64 { prev_abs: self.alpha_locus[rel - 1], abs_ambiguous: self.seg_amb0[rel] }
+    }
+
+    /// Re-runs the forward over segments `rels` and stores their states; see the f32 twin.
+    fn replay_block<F>(&mut self, f: &FwdIn64<'_>, cond_haps: &[usize], haplotypes: &F,
+                       seg_first: usize, rels: std::ops::Range<usize>)
+    where F: Fn(usize, usize) -> bool {
+        let backward = self.pause_backward();
+        let mut cur = self.restart_forward(rels.start, f.graph.segment_start(seg_first + rels.start));
+        let mut ca = vec![false; self.n_cond];
+        for rel in rels {
+            let start = f.graph.segment_start(seg_first + rel);
+            for vi in start..start + f.graph.lengths[seg_first + rel] as usize {
+                for (k, &h) in cond_haps.iter().enumerate() { ca[k] = haplotypes(vi, h); }
+                self.forward_locus(f, &ca, vi, rel == 0, vi == start, &mut cur, false);
+            }
+            self.sum_k();
+            self.store_state(rel);
+        }
+        self.resume_backward(backward);
+    }
+
     /// The forward states at missing loci `lo..=hi` (ordinals from the start) of
     /// segment `seg`, replayed up to locus `upto` from the last checkpoint before
     /// `lo` or the segment's start, checkpointing for the later chunks of `s`
-    /// loci; see the f32 twin. The f64 forward starts from a fresh state vector
-    /// (zeros), which is where a replay of the window's first segment starts too.
+    /// loci; see the f32 twin.
     #[allow(clippy::too_many_arguments)]
     fn replay_missing<F>(&mut self, f: &FwdIn64<'_>, cond_haps: &[usize], haplotypes: &F,
                          seg_first: usize, seg: usize, upto: usize, lo: usize, hi: usize, s: usize)
     where F: Fn(usize, usize) -> bool {
         let graph = f.graph;
         let n = self.n_cond * HAP_NUMBER;
-        std::mem::swap(&mut self.prob, &mut self.spare_prob);
-        std::mem::swap(&mut self.prob_sum_k, &mut self.spare_sum_k);
-        let (bwd_sum_h, bwd_sum_t) = (self.prob_sum_h, self.prob_sum_t);
-        self.prob.resize(n, 0.0);
-        self.prob_sum_k.resize(self.n_cond, 0.0);
+        let backward = self.pause_backward();
         let rel = seg - seg_first;
         let start = graph.segment_start(seg);
         let from = self.ckpts.start_below(lo);
@@ -638,18 +697,8 @@ impl SegmentHmmF64 {
             self.prob_sum_h = c.sum_h;
             self.prob_sum_t = c.sum_t;
             (Cursor64 { prev_abs: c.prev_abs, abs_ambiguous: c.abs_ambiguous }, c.vi + 1, c.ord + 1)
-        } else if rel == 0 {
-            self.prob.fill(0.0);
-            self.prob_sum_k.fill(0.0);
-            self.prob_sum_h = [0.0; HAP_NUMBER];
-            self.prob_sum_t = 0.0;
-            (Cursor64 { prev_abs: start, abs_ambiguous: self.seg_amb0[0] }, start, 0)
         } else {
-            self.prob.copy_from_slice(&self.alpha_store[rel - 1]);
-            self.prob_sum_h = self.alpha_sum_store[rel - 1];
-            self.prob_sum_t = self.alpha_sum_sum_store[rel - 1];
-            self.sum_k();
-            (Cursor64 { prev_abs: self.alpha_locus[rel - 1], abs_ambiguous: self.seg_amb0[rel] }, start, 0)
+            (self.restart_forward(rel, start), start, 0)
         };
         let n_keep = hi + 1 - lo;
         super::hmm_segment::grow_exact(&mut self.mis_alpha, n_keep * n, 0.0);
@@ -680,10 +729,7 @@ impl SegmentHmmF64 {
         }
         debug_assert_eq!(next_ck, plan.len());
         self.ckpts.put_plan(plan);
-        std::mem::swap(&mut self.prob, &mut self.spare_prob);
-        std::mem::swap(&mut self.prob_sum_k, &mut self.spare_sum_k);
-        self.prob_sum_h = bwd_sum_h;
-        self.prob_sum_t = bwd_sum_t;
+        self.resume_backward(backward);
     }
 
     // -- BACKWARD --
@@ -740,6 +786,10 @@ impl SegmentHmmF64 {
             let is_amb = var_is_het(e, byte) || var_is_sca(e, byte);
             let is_mis = var_is_mis(e, byte);
             let is_first_in_seg = curr_seg_locus == graph.lengths[curr_seg] as usize - 1;
+            if is_first_in_seg {
+                let rels = self.alpha_blocks.replay_range(curr_seg - seg_first);
+                if !rels.is_empty() { self.replay_block(&f, cond_haps, haplotypes, seg_first, rels); }
+            }
             if mis_w > 0 && is_first_in_seg {
                 seg_mis_next = graph.missing_in(graph.segment_start(curr_seg), vi);
                 replay_lo = seg_mis_next;
